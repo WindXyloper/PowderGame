@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+/textures/1.20.1
+sandpile.html
+powdergame_icon.ico
+powdergame_icon.png
