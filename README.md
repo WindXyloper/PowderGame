@@ -1,4 +1,4 @@
-# Powder Game - Rust Physics Sandbox
+# Powder Game - Rust Physics Sandbox - 0.1.0 version
 
 基于 Rust 和 Pixels 构建的高性能像素粉末沙盒物理引擎。
 
