@@ -5,13 +5,17 @@ edition = "2024"
 
 [dependencies]
 winit = "0.28"
-pixels = "0.13"
+wgpu = "0.17"     # ★ 现代 Rust 图形学行业标准
+pollster = "0.3"  # ★ 用于同步执行异步代码
+bytemuck = "1.15" # ★ 用于把 Rust 的数组安全地转换成字节流发给 GPU
+
 rand = "0.8"
 raw-window-handle = "0.5"
 strum = "0.26"
 strum_macros = "0.26"
 image = "0.24"
 rayon = "1.8"
+half = "2.7.1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.56", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }

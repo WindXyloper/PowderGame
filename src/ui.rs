@@ -332,38 +332,68 @@ impl UiState {
             draw_text(frame, bw, bh, label_bg.x + 4, label_bg.y + 6, display_mat.name(), [255, 200, 0, 255]);
         }
     }
-        // ★ 新增：绘制跟随鼠标的画笔轮廓
+    // pub fn draw(&self) {
+    //     // GPU 渲染重构中，旧版的 CPU 画面写入逻辑已废弃
+    // }
+
+    // ★ 新增：绘制跟随鼠标的画笔轮廓
     pub fn draw_brush_cursor(&self, frame: &mut [u8], bw: u32, bh: u32, cx: i32, cy: i32) {
-        // 如果鼠标悬停在 UI 上，则不显示画笔轮廓
-        if self.hit_test(cx, cy, bw) {
-            return;
-        }
+        if self.hit_test(cx, cy, bw) { return; }
 
         let r = (self.brush_diameter as i32).max(1) / 2;
         let r2 = r * r;
 
+        // ★ 黑洞专属光标：白圈在内(事件视界)，红圈在外(引力范围)
+        if self.selected == Material::BlackHole {
+            let eh_r = (self.brush_diameter as i32).max(1) / 2; // 事件视界就是笔刷大小
+            let eh_r2 = eh_r * eh_r;
+            
+            let g_r = eh_r * 4; // 引力场是白圈的 4 倍
+            let g_r2 = g_r * g_r;
+            
+            for dy in -g_r..=g_r {
+                for dx in -g_r..=g_r {
+                    let d2 = dx * dx + dy * dy;
+                    
+                    // 1. 画中心的事件视界白圈
+                    if d2 <= eh_r2 {
+                        let is_inner = (dx - 1) * (dx - 1) + dy * dy > eh_r2 || (dx + 1) * (dx + 1) + dy * dy > eh_r2 || dx * dx + (dy - 1) * (dy - 1) > eh_r2 || dx * dx + (dy + 1) * (dy + 1) > eh_r2;
+                        if is_inner {
+                            let px = cx + dx; let py = cy + dy;
+                            if px >= 0 && py >= 0 && (px as u32) < bw && (py as u32) < bh {
+                                let i = ((py as u32 * bw + px as u32) as usize) * 4;
+                                frame[i..i+4].copy_from_slice(&[255, 255, 255, 255]); // 白圈
+                            }
+                        }
+                    }
+                    
+                    // 2. 画外围的引力场红圈
+                    if d2 <= g_r2 && d2 > eh_r2 {
+                        let is_outer = (dx - 1) * (dx - 1) + dy * dy > g_r2 || (dx + 1) * (dx + 1) + dy * dy > g_r2 || dx * dx + (dy - 1) * (dy - 1) > g_r2 || dx * dx + (dy + 1) * (dy + 1) > g_r2;
+                        if is_outer {
+                            let px = cx + dx; let py = cy + dy;
+                            if px >= 0 && py >= 0 && (px as u32) < bw && (py as u32) < bh {
+                                let i = ((py as u32 * bw + px as u32) as usize) * 4;
+                                frame[i..i+4].copy_from_slice(&[255, 50, 50, 255]); // 红圈
+                            }
+                        }
+                    }
+                }
+            }
+            return; 
+        }
+
+        // 普通白色圆圈
         for dy in -r..=r {
             for dx in -r..=r {
                 let d2 = dx * dx + dy * dy;
-                // 判断当前像素是否在画笔圆内
                 if d2 <= r2 {
-                    // 判断它的上下左右是否有任意一个像素在圆外，如果有，说明它是边缘
-                    let is_edge = 
-                        (dx - 1) * (dx - 1) + dy * dy > r2 ||
-                        (dx + 1) * (dx + 1) + dy * dy > r2 ||
-                        dx * dx + (dy - 1) * (dy - 1) > r2 ||
-                        dx * dx + (dy + 1) * (dy + 1) > r2;
-
+                    let is_edge = (dx - 1) * (dx - 1) + dy * dy > r2 || (dx + 1) * (dx + 1) + dy * dy > r2 || dx * dx + (dy - 1) * (dy - 1) > r2 || dx * dx + (dy + 1) * (dy + 1) > r2;
                     if is_edge {
-                        let px = cx + dx;
-                        let py = cy + dy;
+                        let px = cx + dx; let py = cy + dy;
                         if px >= 0 && py >= 0 && (px as u32) < bw && (py as u32) < bh {
                             let i = ((py as u32 * bw + px as u32) as usize) * 4;
-                            // 写入纯白色
-                            frame[i] = 255;
-                            frame[i + 1] = 255;
-                            frame[i + 2] = 255;
-                            // Alpha 保持不变
+                            frame[i..i+4].copy_from_slice(&[255, 255, 255, 255]);
                         }
                     }
                 }

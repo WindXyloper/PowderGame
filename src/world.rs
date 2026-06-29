@@ -1,5 +1,6 @@
 use crate::cells::{Material, Solid};
 use rand::Rng;
+use half::f16;
 use rayon::prelude::*; 
 
 pub struct World {
@@ -7,6 +8,12 @@ pub struct World {
     pub height: u32,
 
     pub solid: Vec<Solid>,
+
+    pub solid_vx: Vec<f32>,
+    pub solid_vy: Vec<f32>,
+
+    pub updated: Vec<bool>,
+
     pub fuel: Vec<f32>,
     pub water: Vec<f32>,
     pub wave: Vec<f32>,
@@ -16,7 +23,10 @@ pub struct World {
     // ★ 新增：风场与粒子系统
     pub wind_vx: Vec<f32>,
     pub wind_vy: Vec<f32>,
-    pub wind_particles: Vec<(f32, f32, f32)>, // (x, y, life)
+    // 增加 vx, vy 两个属性，记录粒子自身的惯性
+    pub wind_particles: Vec<(f32, f32, f32, f32, f32)>, // (x, y, vx, vy, life)
+    pub wind_gen: Vec<u16>, // ★ 新增：隐形风场发生器层！
+    pub active_blackholes: Vec<(f32, f32, f32, f32)>, // ★ 新增
 
     water_delta: Vec<f32>,
     water_vx: Vec<f32>,
@@ -66,10 +76,17 @@ impl World {
             wave: vec![0.0; n],
             fire: vec![0.0; n],
             custom: vec![0; n],
+
+            solid_vx: vec![0.0; n], // ★ 新增
+            solid_vy: vec![0.0; n], // ★ 新增
+
+            updated: vec![false; n], // ★ 新增
             
             wind_vx: vec![0.0; n],
             wind_vy: vec![0.0; n],
             wind_particles: Vec::new(),
+            wind_gen: vec![0; n], // ★ 新增
+            active_blackholes: Vec::new(), // ★ 新增
 
             water_delta: vec![0.0; n],
             water_vx: vec![0.0; n],
@@ -86,6 +103,8 @@ impl World {
         let n = (new_w * new_h) as usize;
 
         let mut new_solid = vec![Solid::Empty; n];
+        let mut new_solid_vx = vec![0.0; n]; // ★ 新增
+        let mut new_solid_vy = vec![0.0; n]; // ★ 新增
         let mut new_fuel = vec![0.0f32; n];
         let mut new_water = vec![0.0f32; n];
         let mut new_wave = vec![0.0f32; n];
@@ -93,6 +112,7 @@ impl World {
         let mut new_custom = vec![0u16; n];
         let mut new_wind_vx = vec![0.0f32; n];
         let mut new_wind_vy = vec![0.0f32; n];
+        let mut new_wind_gen = vec![0u16; n]; // ★ 新增
 
         let copy_w = self.width.min(new_w);
         let copy_h = self.height.min(new_h);
@@ -102,6 +122,8 @@ impl World {
                 let old_i = (y * self.width + x) as usize;
                 let new_i = (y * new_w + x) as usize;
                 new_solid[new_i] = self.solid[old_i];
+                new_solid_vx[new_i] = self.solid_vx[old_i]; // ★ 新增
+                new_solid_vy[new_i] = self.solid_vy[old_i]; // ★ 新增
                 new_fuel[new_i] = self.fuel[old_i];
                 new_water[new_i] = self.water[old_i];
                 new_wave[new_i] = self.wave[old_i];
@@ -109,12 +131,16 @@ impl World {
                 new_custom[new_i] = self.custom[old_i];
                 new_wind_vx[new_i] = self.wind_vx[old_i];
                 new_wind_vy[new_i] = self.wind_vy[old_i];
+                new_wind_gen[new_i] = self.wind_gen[old_i]; // ★ 新增
             }
         }
 
         self.width = new_w;
         self.height = new_h;
         self.solid = new_solid;
+        self.solid_vx = new_solid_vx; // ★ 新增
+        self.solid_vy = new_solid_vy; // ★ 新增
+        self.updated = vec![false; n]; // ★ 新增：调整大小时重置
         self.fuel = new_fuel;
         self.water = new_water;
         self.wave = new_wave;
@@ -122,7 +148,7 @@ impl World {
         self.custom = new_custom;
         self.wind_vx = new_wind_vx;
         self.wind_vy = new_wind_vy;
-        
+        self.wind_gen = new_wind_gen; // ★ 新增
         self.wind_particles.clear();
 
         self.water_delta = vec![0.0; n];
@@ -204,10 +230,46 @@ impl World {
                             self.wind_vy[i] = (self.wind_vy[i] + vy).clamp(-15.0, 15.0);
                         }
                     }
+                    Material::WindGen => {
+                        // ★ 放开限制：让风速可以随着手速爆发到极高！
+                        // 但是为了保证能塞入 u16，我们把它按比例映射到 0~65535。
+                        // 由于极坐标更利于保存，我们存：角度(8位) 和 强度(8位)
+                        
+                        let speed = (brush_vx * brush_vx + brush_vy * brush_vy).sqrt();
+                        if speed > 0.01 {
+                            // 角度: atan2 范围是 -PI 到 PI，映射到 0~255
+                            let angle = brush_vy.atan2(brush_vx);
+                            let angle_u8 = ((angle + std::f32::consts::PI) / (std::f32::consts::PI * 2.0) * 255.0).clamp(0.0, 255.0) as u16;
+                            
+                            // 强度: 最高纪录到 30.0，映射到 1~255 (0用来表示没有风场)
+                            let speed_u8 = (speed * 8.0).clamp(1.0, 255.0) as u16;
+                            
+                            self.wind_gen[i] = (angle_u8 << 8) | speed_u8;
+                        }
+                    }
+                    Material::BlackHole => {} // 黑洞的 Brush 被上层拦截了，这里置空即可
                 }
             }
         }
     }
+
+    // ★ 1. 放置单核心黑洞
+    pub fn place_blackhole(&mut self, cx: i32, cy: i32, diameter: u32) {
+        if !self.in_bounds(cx, cy) { return; }
+        let i = self.idx(cx as u32, cy as u32);
+        self.solid[i] = Solid::BlackHole;
+        
+        // 清理原地的其他物质
+        self.water[i] = 0.0;
+        self.fire[i] = 0.0;
+        self.fuel[i] = 0.0;
+        
+        // 存入引力半径 (受画笔控制，上限255)
+        let radius = (diameter / 2).max(1).min(255) as u16; 
+        self.custom[i] = radius; 
+    }
+
+
 
     pub fn erase_circle(&mut self, cx: i32, cy: i32, diameter: u32) {
         let r = (diameter as i32).max(1) / 2;
@@ -221,6 +283,8 @@ impl World {
                 let i = self.idx(x as u32, y as u32);
                 self.solid[i] = Solid::Empty;
                 self.fuel[i] = 0.0;
+                self.solid_vx[i] = 0.0;
+                self.solid_vy[i] = 0.0;
                 self.water[i] = 0.0;
                 self.fire[i] = 0.0;
                 self.wave[i] = 0.0;
@@ -230,6 +294,7 @@ impl World {
                 self.custom[i] = 0; 
                 self.wind_vx[i] = 0.0; // ★ 清理风场
                 self.wind_vy[i] = 0.0;
+                self.wind_gen[i] = 0; // ★ 新增：橡皮擦清理发生器
             }
         }
     }
@@ -263,7 +328,9 @@ impl World {
                     let i = (y * w + x) as usize;
 
                     // ★ 有水、有火、或有风，保持唤醒
-                    if water[i] > 0.001 || fire[i] > 0.001 || wind_vx[i].abs() > 0.2 || wind_vy[i].abs() > 0.2 {
+                    if water[i] > 0.001 || fire[i] > 0.001 || wind_vx[i].abs() > 0.2 || wind_vy[i].abs() > 0.2 
+                        || solid[i] == Solid::BlackHole || self.wind_gen[i] != 0 
+                    {
                         active = true; break 'outer;
                     }
 
@@ -317,30 +384,185 @@ impl World {
     pub fn update(&mut self) {
         self.prepare_chunks(); 
         
-        self.update_sand();
+        // 1. 先计算风场（风可能会在这个阶段撕碎水面，把水转换为 WaterDrop）
+        self.update_wind();   
+        
+        // 2. 检查有没有悬空的水，把它剥离成自由落体的 WaterDrop
+        self.convert_falling_water(); 
+        
+        // 3. 动力学引擎介入：让所有的粉末、沙子，以及刚才产生的 WaterDrop 进行下落、受风吹飞和碰撞检测
+        self.update_kinematics();
+        
+        // 4. 剩下的那些安安稳稳趴在地上没有掉下去的水，进行连通器和水压摊平模拟
         self.update_water();
         self.update_wave();
-        self.update_dirt();
         
+        // 5. 其他慢速的化学反应与生态逻辑
+        self.update_dirt();
         self.update_plants(); 
         self.update_fire();   
-        self.update_wind();   // ★ 衰减风场与推进粒子
 
         self.frame_count += 1; 
     }
 
+        // ★ 悬空即解体：从下往上遍历，一帧内引爆悬空水
+    fn convert_falling_water(&mut self) {
+        let w = self.width;
+        let h = self.height;
+        for cy in (0..self.chunk_h).rev() {
+            for cx in 0..self.chunk_w {
+                if !self.active_chunks[(cy * self.chunk_w + cx) as usize] { continue; }
+                let y_start = cy * Self::CHUNK_SIZE;
+                let y_end = (y_start + Self::CHUNK_SIZE).min(h);
+                let x_start = cx * Self::CHUNK_SIZE;
+                let x_end = (x_start + Self::CHUNK_SIZE).min(w);
+                
+                for y in (y_start..y_end).rev() {
+                    for x in x_start..x_end {
+                        let i = self.idx(x, y);
+                        // 只处理有网格水的地方
+                        if self.solid[i] != Solid::Empty || self.water[i] <= 0.05 { continue; }
+                        
+                        if y + 1 < h {
+                            let down_i = self.idx(x, y + 1);
+                            let down_solid = self.solid[down_i];
+                            
+                            // ★ 表面张力崩溃铁律：正下方是空气，或者是正在飞舞的水珠
+                            if (down_solid == Solid::Empty && self.water[down_i] < 0.1) || down_solid == Solid::WaterDrop {
+                                let amt = self.water[i];
+                                self.solid[i] = Solid::WaterDrop;
+                                self.custom[i] = (amt * 100.0).clamp(0.0, 500.0) as u16; // 绝对质量守恒
+                                self.solid_vx[i] = self.water_vx[i]; // 继承波浪动量
+                                self.solid_vy[i] = self.water_vy[i] + 0.5; // 给一点重力初速度
+                                
+                                // 从网格死水中抹除
+                                self.water[i] = 0.0; 
+                                self.water_vx[i] = 0.0;
+                                self.water_vy[i] = 0.0;
+                                self.wave[i] = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    // ========== ★ 风场与虚拟粒子系统 + 物理交互 ==========
-        // ========== ★ 风场与虚拟粒子系统 + 物理交互 ==========
+
+
+    // ========== ★ 全局矢量力场维护 (风力、引力、事件视界) ==========
     fn update_wind(&mut self) {
         let mut rng = rand::thread_rng();
         let w = self.width;
         let h = self.height;
+        self.active_blackholes.clear(); // 每帧开始清空
 
-        // 收集火焰和水分的位移意图，统一结算，防止单帧内无限穿模计算
         let mut fire_moves = Vec::new();
-        let mut water_moves = Vec::new();
+        // let mut water_moves = Vec::new();
 
+        // =======================================================
+        // 第一阶段：力场源头注入 (黑洞引力、风机吹风与事件视界消除)
+        // =======================================================
+        for cy in 0..self.chunk_h {
+            for cx in 0..self.chunk_w {
+                if !self.active_chunks[(cy * self.chunk_w + cx) as usize] { continue; }
+                let y_start = cy * Self::CHUNK_SIZE;
+                let y_end = (y_start + Self::CHUNK_SIZE).min(h);
+                let x_start = cx * Self::CHUNK_SIZE;
+                let x_end = (x_start + Self::CHUNK_SIZE).min(w);
+
+                for y in y_start..y_end {
+                    for x in x_start..x_end {
+                        let i = self.idx(x, y);
+                        
+                        // 1. 刚体黑洞 (处理引力与事件视界)
+                        if self.solid[i] == Solid::BlackHole {
+                            let eh_radius = (self.custom[i] & 0xFF) as i32;
+                            if eh_radius == 0 { continue; }
+                            
+                            let g_radius = eh_radius * 4; 
+                            let eh_r2 = eh_radius * eh_radius;
+                            let g_r2 = g_radius * g_radius;
+
+                            // ★ 将黑洞记录下来，传给粒子系统和 Shader！
+                            self.active_blackholes.push((x as f32, y as f32, eh_radius as f32, g_radius as f32));
+
+                            for dy in -g_radius..=g_radius {
+                                for dx in -g_radius..=g_radius {
+                                    let d2 = dx * dx + dy * dy;
+                                    if d2 > g_r2 { continue; }
+
+                                    let tx = x as i32 + dx;
+                                    let ty = y as i32 + dy;
+                                    if !self.in_bounds(tx, ty) { continue; }
+                                    let ti = self.idx(tx as u32, ty as u32);
+                                    
+                                    // A. 核心层：事件视界，吞噬一切 (哪怕是风机也能吞掉)
+                                    if d2 <= eh_r2 {
+                                        if self.solid[ti] != Solid::BlackHole {
+                                            self.solid[ti] = Solid::Empty;
+                                        }
+                                        self.water[ti] = 0.0;
+                                        self.fire[ti] = 0.0;
+                                        self.fuel[ti] = 0.0;
+                                        self.wind_vx[ti] = 0.0;
+                                        self.wind_vy[ti] = 0.0;
+                                        self.wind_gen[ti] = 0; // 连风场发生器一起撕碎
+                                        continue;
+                                    }
+
+                                    // B. 外围层：引力场
+                                    // 改用 1/r 而不是 1/r^2，在 2D 游戏里吸入感更平滑强烈
+                                    let dist = (d2 as f32).sqrt().max(0.1);
+                                    let force = (eh_radius as f32 * 3.0) / dist; 
+                                    
+                                    let dir_x = -dx as f32 / dist;
+                                    let dir_y = -dy as f32 / dist;
+                                    
+                                    self.wind_vx[ti] = (self.wind_vx[ti] + dir_x * force).clamp(-15.0, 15.0);
+                                    self.wind_vy[ti] = (self.wind_vy[ti] + dir_y * force).clamp(-15.0, 15.0);
+                                }
+                            }
+                        }
+
+                        // 2. 隐形风场发生器 (作为独立的网格层，不阻挡固体实体)
+                        let wg = self.wind_gen[i];
+                        if wg != 0 {
+                            // ★ 极坐标逆向解码：完美还原你鼠标划过时的角度和绝对速度！
+                            let angle_u8 = (wg >> 8) as f32;
+                            let speed_u8 = (wg & 0xFF) as f32;
+                            
+                            let angle = angle_u8 / 255.0 * (std::f32::consts::PI * 2.0) - std::f32::consts::PI;
+                            let speed = speed_u8 / 8.0;
+                            
+                            // 恢复出原始速度向量，并稍微放大以抵消物理引擎的阻力
+                            let gen_vx = angle.cos() * speed * 2.0;
+                            let gen_vy = angle.sin() * speed * 2.0;
+                            
+                            let curl = (y as f32 * 0.2 + self.frame_count as f32 * 0.1).sin() * 0.5;
+                            let turb_vx = gen_vx + curl * gen_vy.signum(); 
+                            let turb_vy = gen_vy - curl * gen_vx.signum();
+                            
+                            for dy in -1..=1 {
+                                for dx in -1..=1 {
+                                    let tx = x as i32 + dx; let ty = y as i32 + dy;
+                                    if self.in_bounds(tx, ty) {
+                                        let ti = self.idx(tx as u32, ty as u32);
+                                        // ★ 关键修改：改为 Lerp，让当前网格风速向我们手画的发生器风速平滑靠近
+                                        self.wind_vx[ti] += (turb_vx - self.wind_vx[ti]) * 0.15;
+                                        self.wind_vy[ti] += (turb_vy - self.wind_vy[ti]) * 0.15;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // =======================================================
+        // 第二阶段：矢量场结算 (作用于物质，并自我衰减)
+        // =======================================================
         for cy in 0..self.chunk_h {
             for cx in 0..self.chunk_w {
                 if !self.active_chunks[(cy * self.chunk_w + cx) as usize] { continue; }
@@ -350,53 +572,69 @@ impl World {
                 let x_end = (x_start + Self::CHUNK_SIZE).min(w);
 
                 let mut chunk_has_wind = false;
+                
                 for y in y_start..y_end {
                     for x in x_start..x_end {
                         let i = self.idx(x, y);
                         
                         let vx = self.wind_vx[i];
                         let vy = self.wind_vy[i];
-                        let speed = (vx * vx + vy * vy).sqrt();
+                        let sq_speed = vx * vx + vy * vy;
 
-                        if speed > 0.01 {
-                            // 1. 风场自身物理衰减
+                        if sq_speed > 0.0001 {
+                            let speed = sq_speed.sqrt();
+                            
+                            // 1. 矢量场自身物理衰减 (空气阻尼)
                             self.wind_vx[i] *= 0.96; 
                             self.wind_vy[i] *= 0.96;
                             chunk_has_wind = true;
 
-                            // 2. 吹动水（注入波浪动量 + 强风吹偏水柱）
+                            // 2. 吹动水（注入波浪与水雾抽离）
                             if self.water[i] > 0.01 {
-                                // 保留对水面的波浪影响
                                 self.water_vx[i] = (self.water_vx[i] + vx * 0.1).clamp(-4.0, 4.0);
                                 self.water_vy[i] = (self.water_vy[i] + vy * 0.1).clamp(-4.0, 4.0);
                                 if y == 0 || self.water[self.idx(x, y - 1)] < 0.2 {
                                     self.wave_v[i] += vx * 0.05; 
                                 }
 
-                                // ★ 新增：平流吹飞水滴（水雾/水柱偏转）
-                                // 只要风速大于 2.0，就能将部分水珠吹向空中
-                                if speed > 2.0 {
-                                    let tx = (x as f32 + vx * 0.25).round() as i32;
-                                    let ty = (y as f32 + vy * 0.25).round() as i32;
-                                    if (tx != x as i32 || ty != y as i32) && self.in_bounds(tx, ty) {
-                                        let ti = self.idx(tx as u32, ty as u32);
-                                        // 只能把水吹到空气中
-                                        if self.solid[ti] == Solid::Empty {
-                                            // 风越大，带走的水量越多
-                                            let spray_factor = (speed / 15.0).clamp(0.0, 1.0);
-                                            let amount = self.water[i] * 0.4 * spray_factor;
-                                            if amount > 0.01 {
-                                                water_moves.push((i, ti, amount));
-                                            }
-                                        }
-                                    }
-                                }
+                                // if speed > 2.0 {
+                                //     let abs_vx = (vx * 0.25).abs();
+                                //     let move_x = (abs_vx.floor() as i32 + if rng.gen_range(0.0..1.0) < abs_vx.fract() { 1 } else { 0 }) * vx.signum() as i32;
+                                //     let abs_vy = (vy * 0.25).abs();
+                                //     let move_y = (abs_vy.floor() as i32 + if rng.gen_range(0.0..1.0) < abs_vy.fract() { 1 } else { 0 }) * vy.signum() as i32;
+
+                                //     let tx = x as i32 + move_x;
+                                //     let ty = y as i32 + move_y;
+
+                                //     if (tx != x as i32 || ty != y as i32) && self.in_bounds(tx, ty) {
+                                //         let ti = self.idx(tx as u32, ty as u32);
+                                //         if self.solid[ti] == Solid::Empty {
+                                //             let spray_factor = (speed / 15.0).clamp(0.0, 1.0);
+                                //             let amount = self.water[i] * 0.4 * spray_factor;
+                                //             if amount > 0.05 {
+                                //                 // ★ 直接将撕裂的水化作 WaterDrop 实体吹飞！
+                                //                 self.solid[ti] = Solid::WaterDrop;
+                                //                 self.custom[ti] = (amount * 100.0).clamp(0.0, 500.0) as u16;
+                                //                 self.solid_vx[ti] = vx * 0.6; // 继承风速
+                                //                 self.solid_vy[ti] = vy * 0.6;
+                                //                 self.water[i] -= amount; 
+                                //                 self.updated[ti] = true;
+                                //             }
+                                //         }
+                                //     }
+                                // }
                             }
 
                             // 3. 吹偏火焰与风助火势
                             if self.fire[i] > 0.05 && speed > 1.0 { 
-                                let tx = (x as f32 + vx * 0.4).round() as i32;
-                                let ty = (y as f32 + vy * 0.4).round() as i32;
+                                // 同样运用概率抖动取整
+                                let abs_vx = (vx * 0.4).abs();
+                                let move_x = (abs_vx.floor() as i32 + if rng.gen_range(0.0..1.0) < abs_vx.fract() { 1 } else { 0 }) * vx.signum() as i32;
+                                let abs_vy = (vy * 0.4).abs();
+                                let move_y = (abs_vy.floor() as i32 + if rng.gen_range(0.0..1.0) < abs_vy.fract() { 1 } else { 0 }) * vy.signum() as i32;
+
+                                let tx = x as i32 + move_x;
+                                let ty = y as i32 + move_y;
                                 
                                 if (tx != x as i32 || ty != y as i32) && self.in_bounds(tx, ty) {
                                     let amount = self.fire[i] * 0.4;
@@ -404,94 +642,32 @@ impl World {
                                 }
                             }
 
-                            // 4. 吹飞粉末 (精细化阻尼、湿度关联与沙尘暴湍流)
+                            // 4. 力场注入粉末系统！(受向心力和风机控制)
                             let category = self.solid[i].category();
                             if category == crate::cells::PhysicsCategory::Powder {
-                                // (起飞阈值, 吹飞概率, 飞行距离倍率)
-                                let (threshold, prob, fly_mult) = match self.solid[i] {
-                                    // ★ 大幅强化沙子：门槛极低，几乎100%起飞，单帧飞行距离翻倍
-                                    Solid::Sand => (0.5, 0.95, 1.5), 
+                                let accel_factor = match self.solid[i] {
+                                    Solid::Sand => 0.25, 
+                                    Solid::WaterDrop => 0.35, // ★ 水滴很轻，极易被风吹飞
                                     Solid::Dirt => {
-                                        // 泥土保持原样，越湿越重
                                         let wetness = (self.water[i] / 0.5).clamp(0.0, 1.0);
-                                        let t = 2.0 + wetness * 7.0; 
-                                        let p = 0.5 - wetness * 0.4; 
-                                        let m = 0.4 - wetness * 0.2; 
-                                        (t, p, m)
+                                        0.15 - wetness * 0.13 
                                     },
-                                    Solid::Seed => (0.8, 0.8, 1.2), // 种子也很轻
-                                    _ => (1.5, 0.5, 0.4), 
+                                    Solid::Seed => 0.35, 
+                                    _ => 0.1,
                                 };
 
-                                if speed > threshold && rng.gen_bool(prob as f64) {
-                                    // ★ 加入湍流扰动 (Turbulence)
-                                    // 给沙子附加微小的随机散射，以及微弱的向上升力 (-0.8..0.2)，营造弥散的烟尘感
-                                    let turb_x = rng.gen_range(-0.5..0.5);
-                                    let turb_y = if self.solid[i] == Solid::Sand { rng.gen_range(-0.8..0.2) } else { 0.0 };
-                                    
-                                    let end_x = (x as f32 + (vx + turb_x) * fly_mult).round() as i32;
-                                    let end_y = (y as f32 + (vy + turb_y) * fly_mult).round() as i32;
-                                    
-                                    let dx = end_x - x as i32;
-                                    let dy = end_y - y as i32;
-                                    let steps = dx.abs().max(dy.abs());
-                                    
-                                    if steps > 0 {
-                                        let x_inc = dx as f32 / steps as f32;
-                                        let y_inc = dy as f32 / steps as f32;
-                                        let mut cx = x as f32;
-                                        let mut cy = y as f32;
-                                        
-                                        let mut final_x = x as u32;
-                                        let mut final_y = y as u32;
-                                        
-                                        // DDA 射线步进防穿模
-                                        for _ in 1..=steps {
-                                            cx += x_inc;
-                                            cy += y_inc;
-                                            let tx = cx.round() as i32;
-                                            let ty = cy.round() as i32;
-                                            
-                                            if self.in_bounds(tx, ty) {
-                                                let ti = self.idx(tx as u32, ty as u32);
-                                                if self.solid[ti] == Solid::Empty && self.water[ti] < 0.1 {
-                                                    final_x = tx as u32;
-                                                    final_y = ty as u32;
-                                                } else {
-                                                    break; 
-                                                }
-                                            } else {
-                                                break; 
-                                            }
-                                        }
-                                        
-                                        if final_x != x || final_y != y {
-                                            let ti = self.idx(final_x, final_y);
-                                            self.solid.swap(i, ti);
-                                            self.water.swap(i, ti);
-                                            self.wave.swap(i, ti);
-                                            self.wave_v.swap(i, ti);
-                                            self.water_vx.swap(i, ti);
-                                            self.water_vy.swap(i, ti);
-                                            self.fire.swap(i, ti);
-                                            self.fuel.swap(i, ti);
-                                            self.custom.swap(i, ti);
-                                            
-                                            // ★ 链式反应强化：沙子能携带 95% 的风场动能 (原本是80%)，让沙尘暴能卷出更远
-                                            self.wind_vx[ti] = vx * 0.95;
-                                            self.wind_vy[ti] = vy * 0.95;
-                                        }
-                                    }
+                                if speed > 1.0 {
+                                    self.solid_vx[i] += (vx + rng.gen_range(-0.5..0.5)) * accel_factor;
+                                    self.solid_vy[i] += (vy + rng.gen_range(-0.5..0.5)) * accel_factor;
                                 }
                             }
 
-                            // 5. 强风折断植物 (恢复了抗风强度)
+                            // 5. 强风摧毁植物
                             if self.solid[i] == Solid::Plant {
                                 if speed > 12.0 && rng.gen_bool(0.05) { 
                                     self.solid[i] = Solid::Empty;
                                     self.fuel[i] = 0.0;
                                     self.custom[i] = 0;
-                                    
                                     if rng.gen_bool(0.4) {
                                         self.solid[i] = Solid::Seed;
                                         self.fuel[i] = 100.0;
@@ -499,82 +675,120 @@ impl World {
                                 }
                             }
                         } else {
+                            // 为了避免非常小的浮点数残留，低于阈值直接归零
                             self.wind_vx[i] = 0.0;
                             self.wind_vy[i] = 0.0;
                         }
                     }
                 }
                 
-                // 产生装饰性的风场粒子
+                // 产生装饰性的风场拖尾粒子
                 if chunk_has_wind {
                     for _ in 0..3 { 
                         let rx = x_start + rng.gen_range(0..(x_end - x_start).max(1));
                         let ry = y_start + rng.gen_range(0..(y_end - y_start).max(1));
                         let i = self.idx(rx, ry);
-                        let speed = (self.wind_vx[i] * self.wind_vx[i] + self.wind_vy[i] * self.wind_vy[i]).sqrt();
-                        if speed > 1.5 {
-                            self.wind_particles.push((rx as f32, ry as f32, rng.gen_range(15.0..30.0)));
+                        let sq_speed = self.wind_vx[i] * self.wind_vx[i] + self.wind_vy[i] * self.wind_vy[i];
+                        
+                        // ★ 检查粒子是否在黑洞红圈内，如果是，拒绝生成！
+                        let mut in_bh = false;
+                        for bh in &self.active_blackholes {
+                            let dx = rx as f32 - bh.0;
+                            let dy = ry as f32 - bh.1;
+                            if dx * dx + dy * dy <= bh.3 * bh.3 { in_bh = true; break; }
+                        }
+
+                        if !in_bh && sq_speed > 2.25 { 
+                            // ★ 产生时，把当前网格的速度(vx, vy)赋予给粒子作为初始速度
+                            self.wind_particles.push((rx as f32, ry as f32, self.wind_vx[i], self.wind_vy[i], rng.gen_range(15.0..30.0)));
                         }
                     }
                 }
             }
         }
 
-        // 统一应用水的平流推移 (风吹水柱与水雾)
-        for (src, dst, amount) in water_moves {
-            if self.solid[dst] == Solid::Empty {
-                // 将水转移，单格水满为 5.0
-                self.water[dst] = (self.water[dst] + amount).min(5.0);
-                self.water[src] = (self.water[src] - amount).max(0.0);
-                
-                // 继承水平动力
-                self.water_vx[dst] = self.water_vx[src];
-                self.water_vy[dst] = self.water_vy[src];
-            }
-        }
+        // =======================================================
+        // 第三阶段：实施流体与火焰的热平流移动
+        // =======================================================
+        
+        // 统一应用水的平流推移
+        // for (src, dst, amount) in water_moves {
+        //     if self.solid[dst] == Solid::Empty {
+        //         self.water[dst] = (self.water[dst] + amount).min(5.0);
+        //         self.water[src] = (self.water[src] - amount).max(0.0);
+        //         self.water_vx[dst] = self.water_vx[src];
+        //         self.water_vy[dst] = self.water_vy[src];
+        //     }
+        // }
 
-        // 统一应用火焰的平流推移 (风助火势)
+        // 统一应用火焰的平流推移 (风助火势，膨胀热量)
         for (src, dst, amount) in fire_moves {
             if self.solid[dst] == Solid::Empty {
-                self.fire[dst] = (self.fire[dst] + amount * 1.2).min(5.0);
+                self.fire[dst] = (self.fire[dst] + amount * 0.9).min(5.0); // ★ 改成 0.9 衰减
                 self.fire[src] = (self.fire[src] - amount).max(0.0);
             }
         }
 
-        // 推进浮点粒子
+        // 推进浮点装饰粒子
         let mut i = 0;
         while i < self.wind_particles.len() {
-            let (px, py, life) = self.wind_particles[i];
-            let ix = px as u32;
-            let iy = py as u32;
-
-            if !self.in_bounds(ix as i32, iy as i32) || life <= 0.0 {
-                self.wind_particles.swap_remove(i);
-                continue;
+            // ★ 解构出 5 个参数：坐标、自身速度、生命值
+            let (px, py, p_vx, p_vy, life) = self.wind_particles[i];
+            
+            let mut in_bh = false;
+            for bh in &self.active_blackholes {
+                let dx = px - bh.0; let dy = py - bh.1;
+                if dx * dx + dy * dy <= bh.3 * bh.3 { in_bh = true; break; }
             }
 
+            let ix = px as u32; let iy = py as u32;
+            if in_bh || !self.in_bounds(ix as i32, iy as i32) || life <= 0.0 { 
+                self.wind_particles.swap_remove(i); 
+                continue; 
+            }
+            
             let idx = self.idx(ix, iy);
-            let wx = self.wind_vx[idx];
+            let wx = self.wind_vx[idx]; 
             let wy = self.wind_vy[idx];
-            let speed = (wx * wx + wy * wy).sqrt();
-
-            if speed < 0.5 { 
-                self.wind_particles.swap_remove(i);
-                continue;
+            
+            // ★ 核心：粒子的速度受网格风力影响，缓慢改变方向（拥有了惯性，彻底消除抽风闪烁）
+            let new_vx = p_vx + (wx - p_vx) * 0.15;
+            let new_vy = p_vy + (wy - p_vy) * 0.15;
+            
+            let sq_speed = new_vx * new_vx + new_vy * new_vy;
+            if sq_speed < 0.25 { 
+                self.wind_particles.swap_remove(i); 
+                continue; 
             }
-
-            self.wind_particles[i].0 += wx * 0.4;
-            self.wind_particles[i].1 += wy * 0.4;
-            self.wind_particles[i].2 = life - 1.0;
+            
+            self.wind_particles[i].0 += new_vx * 0.4;
+            self.wind_particles[i].1 += new_vy * 0.4;
+            self.wind_particles[i].2 = new_vx; // ★ 存回新速度
+            self.wind_particles[i].3 = new_vy;
+            self.wind_particles[i].4 = life - 1.0;
             i += 1;
         }
+    
     }
 
-    fn update_sand(&mut self) {
+        // ========== ★ 现代化的独立动量与连续碰撞引擎 ==========
+    fn update_kinematics(&mut self) {
         let w = self.width;
         let h = self.height;
         let mut rng = rand::thread_rng();
 
+        // ★ 每帧开始时，把所有的锁清空（内存块操作，耗时极短，约0.01毫秒）
+        self.updated.fill(false);
+
+        // 物理常量
+        let gravity = 0.35;        
+        let max_vx = 3.5;          // ★ 横向最高速度限制 (原来是 8.0，现在最高只能一秒飞两百像素)
+        let max_vy = 6.0;          // 纵向最高下落速度
+        // let air_friction_x = 0.92; // ★ 横向空气阻力大 (0.92 会让沙子很快慢下来)
+        let air_friction_y = 0.98; // 纵向空气阻力小 (自由落体)
+        let ground_friction = 0.5; 
+
+        // 为了防止下落时产生空隙，保持从下往上遍历
         for cy in (0..self.chunk_h).rev() {
             for cx in 0..self.chunk_w {
                 if !self.active_chunks[(cy * self.chunk_w + cx) as usize] { continue; }
@@ -587,40 +801,204 @@ impl World {
                 for y in (y_start..y_end).rev() {
                     for x in x_start..x_end {
                         let i = self.idx(x, y);
+
+                        // ★ 如果这个格子在这一帧已经被别的地方移过来了，绝对不能再碰它！
+                        if self.updated[i] { continue; }
+                        
+                        // 只有粉末（沙子、泥土、种子等）参与运动学计算
                         if self.solid[i].category() != crate::cells::PhysicsCategory::Powder { continue; }
 
-                        let mut targets = [(x as i32, y as i32 + 1), (x as i32 - 1, y as i32 + 1), (x as i32 + 1, y as i32 + 1)];
-                        if rng.gen_bool(0.5) { targets.swap(1, 2); }
+                        // 1. 物理受力计算 (v = v0 + at)
+                        self.solid_vy[i] += gravity * self.solid[i].gravity_mod();
+                        
+                        let my_density = self.solid[i].density(); // 提取自身密度备用
+                        self.solid_vx[i] *= self.solid[i].air_friction(); 
+                        self.solid_vy[i] *= air_friction_y;
 
-                        for (tx, ty) in targets {
-                            if !self.in_bounds(tx, ty) { continue; }
-                            let ti = self.idx(tx as u32, ty as u32);
-                            if self.solid[ti] != Solid::Empty { continue; }
+                        // ★ 新增：水滴内聚力（防散沙 Boids 算法）
+                        if self.solid[i] == Solid::WaterDrop {
+                            let mut left_water = 0;
+                            let mut right_water = 0;
+                            if x > 0 && self.solid[self.idx(x - 1, y)] == Solid::WaterDrop { left_water += 1; }
+                            if x + 1 < w && self.solid[self.idx(x + 1, y)] == Solid::WaterDrop { right_water += 1; }
+                            // 往同类多的地方挤
+                            if left_water > right_water { self.solid_vx[i] -= 0.15; }
+                            else if right_water > left_water { self.solid_vx[i] += 0.15; }
+                        }
 
-                            let had_water = self.water[ti] > 0.05;
-                            self.solid.swap(i, ti);
-                            self.water.swap(i, ti);
-                            self.wave.swap(i, ti);
-                            self.wave_v.swap(i, ti);
-                            self.water_vx.swap(i, ti);
-                            self.water_vy.swap(i, ti);
-                            self.fire.swap(i, ti);
-                            self.fuel.swap(i, ti);   // 保持耐久度
-                            self.custom.swap(i, ti); // 保持基因
+                        // 限制最高速度
+                        self.solid_vx[i] = self.solid_vx[i].clamp(-max_vx, max_vx);
+                        // ★ 关键修改：把向上的极限速度（负数）放宽到 -15.0，而下落依然是 6.0
+                        self.solid_vy[i] = self.solid_vy[i].clamp(-15.0, max_vy);
 
-                            if had_water {
-                                self.wave_v[ti] += 2.5;
-                                self.wave_v[i] -= 1.0;
-                                self.water_vy[ti] += 0.5;
+                        let vx = self.solid_vx[i];
+                        let vy = self.solid_vy[i];
+
+                        // ★ 新增：提前融化判定（如果落入死水或砸到实地）
+                        if self.solid[i] == Solid::WaterDrop && y + 1 < h {
+                            let down_i = self.idx(x, y + 1);
+                            let down_solid = self.solid[down_i];
+                            // 铁律：撞到死水，或者撞到真正的地面，瞬间融化
+                            if self.water[down_i] >= 0.1 || (down_solid != Solid::Empty && down_solid != Solid::WaterDrop) {
+                                let amt = self.custom[i] as f32 / 100.0;
+                                self.solid[i] = Solid::Empty;
+                                self.custom[i] = 0;
+                                self.water[i] = (self.water[i] + amt).min(5.0); // 释放水量
+                                self.water_vx[i] = vx * 0.5; // 动能传递
+                                self.water_vy[i] = vy * 0.5;
+                                self.wave_v[i] += amt * 0.5 + vy * 0.2; // 激起浪花
+                                self.solid_vx[i] = 0.0;
+                                self.solid_vy[i] = 0.0;
+                                self.updated[i] = true;
+                                continue; // 结束运算，不再执行 DDA 碰撞
                             }
-                            break;
+                        }
+
+                        // 如果几乎静止，并且正下方有支撑，就不做昂贵的射线步进，给 CPU 省算力
+                        if vy.abs() < 0.5 && y + 1 < h {
+                            let down_i = self.idx(x, y + 1);
+                            let down_solid = self.solid[down_i];
+                            let down_water = self.water[down_i];
+                            
+                            // ★ 注入密度判定：如果下方是空气，或者下方是水但“我比水重”，我就必须往下掉！不能静止！
+                            let can_fall = down_solid == Solid::Empty && (down_water < 0.1 || my_density > 1.0);
+
+                            if !can_fall {
+                                // 尝试经典的左右滑落 (安息角计算)
+                                let mut targets = [
+                                    (x as i32 - 1, y as i32 + 1), 
+                                    (x as i32 + 1, y as i32 + 1)
+                                ];
+                                if rng.gen_bool(0.5) { targets.swap(0, 1); }
+                                
+                                let mut slid = false;
+                                for (tx, ty) in targets {
+                                    if self.in_bounds(tx, ty) {
+                                        let ti = self.idx(tx as u32, ty as u32);
+                                        if self.solid[ti] == Solid::Empty && self.water[ti] < 0.1 {
+                                            self.swap_cells(i, ti);
+                                            self.updated[ti] = true; // ★ 锁住目标位置
+                                            slid = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !slid {
+                                    self.solid_vx[i] = 0.0;
+                                    self.solid_vy[i] = 0.0;
+                                }
+                                continue;
+                            }
+                        }
+
+                        // 2. DDA 连续碰撞检测 (Raycast)
+                        let abs_vx = vx.abs();
+                        // ★ 使用 gen_range(0.0..1.0) 完美避开 Rust 2024 的 gen 关键字冲突！
+                        let move_x = (abs_vx.floor() as i32 + if rng.gen_range(0.0..1.0) < abs_vx.fract() { 1 } else { 0 }) * vx.signum() as i32;
+                        
+                        let abs_vy = vy.abs();
+                        let move_y = (abs_vy.floor() as i32 + if rng.gen_range(0.0..1.0) < abs_vy.fract() { 1 } else { 0 }) * vy.signum() as i32;
+
+                        let end_x = x as i32 + move_x;
+                        let end_y = y as i32 + move_y;
+                        
+                        let dx = end_x - x as i32;
+                        let dy = end_y - y as i32;
+                        let steps = dx.abs().max(dy.abs());
+                        
+                        if steps > 0 {
+                            let x_inc = dx as f32 / steps as f32;
+                            let y_inc = dy as f32 / steps as f32;
+                            let mut cx = x as f32;
+                            let mut cy = y as f32;
+                            
+                            let mut final_x = x;
+                            let mut final_y = y;
+                            let mut hit_wall = false;
+                            
+                            for _ in 1..=steps {
+                                cx += x_inc;
+                                cy += y_inc;
+                                let tx = cx.round() as i32;
+                                let ty = cy.round() as i32;
+                                
+                                if self.in_bounds(tx, ty) {
+                                    let ti = self.idx(tx as u32, ty as u32);
+                                    let target_solid = self.solid[ti];
+                                    let target_water = self.water[ti];
+
+                                    // ★ 注入密度判定：看目标格子是否允许我进入
+                                    let mut can_enter = false;
+                                    if target_solid == Solid::Empty {
+                                        if target_water < 0.1 {
+                                            can_enter = true; 
+                                        } else if self.solid[i] == Solid::WaterDrop {
+                                            hit_wall = true; // ★ 水滴碰到水池，判定为碰撞，让它在后面还原
+                                            break;
+                                        } else if my_density > 1.0 {
+                                            can_enter = true; 
+                                        }
+                                    }
+
+                                    if can_enter {
+                                        final_x = tx as u32;
+                                        final_y = ty as u32;
+                                    } else {
+                                        hit_wall = true;
+                                        break;
+                                    }
+                                } else {
+                                    hit_wall = true;
+                                    break;
+                                }
+                            }
+                            
+                            // 撞击反馈 (摩擦力与动能损失)
+                            if hit_wall {
+                                let i_curr = self.idx(final_x, final_y);
+                                self.solid_vx[i_curr] *= ground_friction; 
+                                // ★ 绝不能清零 vy！保留 80% 的垂直动能，让沙子能顺着风贴着墙壁滑下去！
+                                self.solid_vy[i_curr] *= 0.8; 
+                            }
+
+                            // 实施移动
+                            if final_x != x || final_y != y {
+                                let ti = self.idx(final_x, final_y);
+                                let hit_water = self.water[ti] > 0.1;
+                                
+                                self.swap_cells(i, ti);
+                                self.updated[ti] = true; 
+                                
+                                if hit_water {
+                                    self.wave_v[i] -= 0.6; 
+                                    self.solid_vy[ti] *= 0.6; 
+                                }
+                                
+                                // ★ 新增：撞到侧面墙壁，水珠融化顺流而下
+                                if hit_wall && self.solid[ti] == Solid::WaterDrop {
+                                    let amt = self.custom[ti] as f32 / 100.0;
+                                    self.solid[ti] = Solid::Empty;
+                                    self.custom[ti] = 0;
+                                    self.water[ti] = (self.water[ti] + amt).min(5.0);
+                                    self.wave_v[ti] += amt * 0.2;
+                                }
+                            } else {
+                                self.updated[i] = true;
+                                // ★ 新增：卡死在原地的水珠，强制融化防止堆积
+                                if hit_wall && self.solid[i] == Solid::WaterDrop {
+                                    let amt = self.custom[i] as f32 / 100.0;
+                                    self.solid[i] = Solid::Empty;
+                                    self.custom[i] = 0;
+                                    self.water[i] = (self.water[i] + amt).min(5.0);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-
-        // 清理被掩埋的水分
+        
+        // 保持原有的：清理被掩埋的水分逻辑
         for cy in 0..self.chunk_h {
             for cx in 0..self.chunk_w {
                 if !self.active_chunks[(cy * self.chunk_w + cx) as usize] { continue; }
@@ -640,6 +1018,22 @@ impl World {
                 }
             }
         }
+    }
+
+    // ★ 辅助方法：打包繁琐的交换逻辑，防止代码臃肿
+    #[inline(always)]
+    fn swap_cells(&mut self, i: usize, ti: usize) {
+        self.solid.swap(i, ti);
+        self.solid_vx.swap(i, ti); // ★ 动量跟随物质移动！
+        self.solid_vy.swap(i, ti);
+        self.water.swap(i, ti);
+        self.wave.swap(i, ti);
+        self.wave_v.swap(i, ti);
+        self.water_vx.swap(i, ti);
+        self.water_vy.swap(i, ti);
+        self.fire.swap(i, ti);
+        self.fuel.swap(i, ti);
+        self.custom.swap(i, ti);
     }
 
     fn update_water(&mut self) {

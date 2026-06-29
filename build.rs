@@ -15,7 +15,7 @@ fn main() {
 
         // 【可选的高级操作】：如果你有一个 .ico 格式的图标文件，可以把它放在项目根目录
         // 然后取消下面这行的注释，你的 exe 就会有自己的桌面图标了！
-        res.set_icon("powdergame_icon.ico");
+        res.set_icon("./assets/powdergame_icon.ico");
 
         // 编译资源并绑定到 exe 中
         if let Err(e) = res.compile() {

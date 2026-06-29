@@ -1,251 +1,260 @@
-use crate::cells::Solid;
+use winit::window::Window;
+use winit::dpi::PhysicalSize;
 use crate::world::World;
-use pixels::Pixels;
 use std::path::Path;
 use std::collections::HashMap;
+use crate::cells::Solid;
 use strum::IntoEnumIterator;
 
-pub struct Texture {
-    pub data: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct ShaderUniforms {
+    time: f32,
+    bh_count: u32,
+    pad1: u32,
+    pad2: u32,
+    bh_data: [f32; 64], // 16个黑洞，每个存 (x, y, 白圈半径, 红圈半径)
 }
 
-impl Texture {
-    pub fn load(path: &str, fallback_color: [u8; 4]) -> Self {
-        if Path::new(path).exists() {
-            if let Ok(img) = image::open(path) {
-                let rgba = img.to_rgba8();
-                return Texture {
-                    data: rgba.into_raw(),
-                    width: img.width(),
-                    height: img.height(),
-                };
+pub struct Renderer {
+    surface: wgpu::Surface, device: wgpu::Device, queue: wgpu::Queue, config: wgpu::SurfaceConfiguration, pub size: PhysicalSize<u32>,
+    render_pipeline: wgpu::RenderPipeline, bind_group_layout: wgpu::BindGroupLayout,
+    
+    tex_solid: wgpu::Texture, tex_custom: wgpu::Texture, tex_water: wgpu::Texture,
+    tex_wave: wgpu::Texture, tex_fire: wgpu::Texture, tex_fuel: wgpu::Texture, 
+    tex_ui: wgpu::Texture, tex_wind: wgpu::Texture,
+    
+    // ★ 新增：存 PNG 贴图的大图集 (Texture Atlas)
+    tex_atlas: wgpu::Texture,
+    uniform_buffer: wgpu::Buffer,
+    
+    bind_group: wgpu::BindGroup, pub buffer_w: u32, pub buffer_h: u32, world_size: (u32, u32),
+
+    buf_solid: Vec<u8>, buf_custom: Vec<u8>, buf_water: Vec<u8>, buf_wave: Vec<u8>, 
+    buf_fire: Vec<u8>, buf_fuel: Vec<u8>, buf_wind: Vec<u8>,
+    pub ui_frame: Vec<u8>, buf_ui: Vec<u8>,
+}
+
+impl Renderer {
+    pub async fn new(window: &Window, size: PhysicalSize<u32>, world_w: u32, world_h: u32) -> Self {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::PRIMARY, ..Default::default() });
+        let surface = unsafe { instance.create_surface(window) }.expect("Failed to create surface");
+        let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), force_fallback_adapter: false }).await.unwrap();
+        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor { label: Some("Main Device"), features: wgpu::Features::empty(), limits: wgpu::Limits::default() }, None).await.unwrap();
+        let surface_caps = surface.get_capabilities(&adapter);
+        let surface_format = surface_caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(surface_caps.formats[0]);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT, format: surface_format, width: size.width, height: size.height,
+            present_mode: wgpu::PresentMode::AutoVsync, alpha_mode: surface_caps.alpha_modes[0], view_formats: vec![],
+        };
+        surface.configure(&device, &config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("Shader"), source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()) });
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Uniforms"), 
+            size: std::mem::size_of::<ShaderUniforms>() as u64, // ★ 扩容
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, 
+            mapped_at_creation: false,
+        });
+
+        // ==========================================
+        // ★ 生成 Texture Atlas (将散碎PNG拼成大长条发给GPU)
+        // ==========================================
+        let textures = TextureSystem::new();
+        let atlas_w = 16;
+        let atlas_h = 256; // 最多支持16个物质，每个高16像素
+        let mut atlas_data = vec![0u8; (atlas_w * atlas_h * 4) as usize];
+        
+        for solid in Solid::iter() {
+            let id = solid as u8 as u32;
+            for y in 0..16 {
+                for x in 0..16 {
+                    let pixel = textures.get_pixel_for(solid, x, y);
+                    let idx = ((id * 16 + y) * atlas_w + x) as usize * 4;
+                    atlas_data[idx..idx+4].copy_from_slice(&pixel);
+                }
             }
         }
+
+        let tex_atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Texture Atlas"), size: wgpu::Extent3d { width: atlas_w, height: atlas_h, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[]
+        });
+        queue.write_texture(
+            wgpu::ImageCopyTexture { texture: &tex_atlas, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &atlas_data, wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(atlas_w * 4), rows_per_image: Some(atlas_h) },
+            wgpu::Extent3d { width: atlas_w, height: atlas_h, depth_or_array_layers: 1 }
+        );
+        // ==========================================
+
+        let mut entries = Vec::new();
+        for i in 0..8 {
+            let sample_type = if i == 0 || i == 1 { wgpu::TextureSampleType::Uint } else { wgpu::TextureSampleType::Float { filterable: false } };
+            entries.push(wgpu::BindGroupLayoutEntry { binding: i, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { multisampled: false, view_dimension: wgpu::TextureViewDimension::D2, sample_type }, count: None });
+        }
+        // binding 8: Uniforms (Time)
+        entries.push(wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None });
+        // binding 9: Texture Atlas
+        entries.push(wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { multisampled: false, view_dimension: wgpu::TextureViewDimension::D2, sample_type: wgpu::TextureSampleType::Float { filterable: false } }, count: None });
+        
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Layout"), entries: &entries });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("Pipeline Layout"), bind_group_layouts: &[&bind_group_layout], push_constant_ranges: &[] });
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Pipeline"), layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader, entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() }, depth_stencil: None, multisample: wgpu::MultisampleState::default(), multiview: None,
+        });
+
+        let (t1, t2, t3, t4, t5, t6, t7, t8, bind_group) = Self::create_bind_group(&device, &bind_group_layout, world_w, world_h, &uniform_buffer, &tex_atlas);
+
+        Self {
+            surface, device, queue, config, size, render_pipeline, bind_group_layout, uniform_buffer, tex_atlas,
+            tex_solid: t1, tex_custom: t2, tex_water: t3, tex_wave: t4, tex_fire: t5, tex_fuel: t6, tex_ui: t7, tex_wind: t8, bind_group,
+            buffer_w: world_w, buffer_h: world_h, world_size: (world_w, world_h),
+            buf_solid: vec![], buf_custom: vec![], buf_water: vec![], buf_wave: vec![], buf_fire: vec![], buf_fuel: vec![], buf_wind: vec![],
+            ui_frame: vec![0; (world_w * world_h * 4) as usize], buf_ui: vec![],
+        }
+    }
+
+    fn create_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, w: u32, h: u32, u_buf: &wgpu::Buffer, atlas: &wgpu::Texture) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let create_tex = |lbl: &str, fmt: wgpu::TextureFormat| device.create_texture(&wgpu::TextureDescriptor { label: Some(lbl), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage, view_formats: &[] });
+
+        let t_solid = create_tex("Solid", wgpu::TextureFormat::R8Uint);
+        let t_custom = create_tex("Custom", wgpu::TextureFormat::R16Uint);
+        let t_water = create_tex("Water", wgpu::TextureFormat::R32Float);
+        let t_wave = create_tex("Wave", wgpu::TextureFormat::R32Float);
+        let t_fire = create_tex("Fire", wgpu::TextureFormat::R32Float);
+        let t_fuel = create_tex("Fuel", wgpu::TextureFormat::R32Float);
+        let t_ui = create_tex("UI", wgpu::TextureFormat::Rgba8UnormSrgb);
+        let t_wind = create_tex("Wind", wgpu::TextureFormat::R32Float);
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Bind Group"), layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t_solid.create_view(&wgpu::TextureViewDescriptor::default())) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&t_custom.create_view(&wgpu::TextureViewDescriptor::default())) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&t_water.create_view(&wgpu::TextureViewDescriptor::default())) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&t_wave.create_view(&wgpu::TextureViewDescriptor::default())) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&t_fire.create_view(&wgpu::TextureViewDescriptor::default())) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&t_fuel.create_view(&wgpu::TextureViewDescriptor::default())) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&t_ui.create_view(&wgpu::TextureViewDescriptor::default())) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&t_wind.create_view(&wgpu::TextureViewDescriptor::default())) },
+                wgpu::BindGroupEntry { binding: 8, resource: u_buf.as_entire_binding() }, // ★ 笔误已修复为 u_buf
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&atlas.create_view(&wgpu::TextureViewDescriptor::default())) },
+            ],
+        });
+        (t_solid, t_custom, t_water, t_wave, t_fire, t_fuel, t_ui, t_wind, bind_group)
+    }
+
+    pub fn resize(&mut self, new_size: PhysicalSize<u32>) {
+        if new_size.width > 0 && new_size.height > 0 { self.size = new_size; self.config.width = new_size.width; self.config.height = new_size.height; self.surface.configure(&self.device, &self.config); }
+    }
+
+    fn pad_and_copy(src_u8: &[u8], width: u32, height: u32, bytes_per_pixel: u32, buffer: &mut Vec<u8>) -> u32 {
+        let unpadded_bytes_per_row = width * bytes_per_pixel;
+        let padded_bytes_per_row = (unpadded_bytes_per_row + 255) & !255;
+        let req_len = (padded_bytes_per_row * height) as usize;
+        if buffer.len() != req_len { buffer.resize(req_len, 0); }
+        for y in 0..height {
+            let src_s = (y * unpadded_bytes_per_row) as usize;
+            let dst_s = (y * padded_bytes_per_row) as usize;
+            buffer[dst_s..dst_s + unpadded_bytes_per_row as usize].copy_from_slice(&src_u8[src_s..src_s + unpadded_bytes_per_row as usize]);
+        }
+        padded_bytes_per_row
+    }
+
+    fn write_tex(&self, texture: &wgpu::Texture, data: &[u8], bpr: u32, w: u32, h: u32) {
+        self.queue.write_texture(wgpu::ImageCopyTexture { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, data, wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+    }
+
+    pub fn update_world(&mut self, world: &World) {
+        if self.world_size != (world.width, world.height) {
+            self.world_size = (world.width, world.height); self.buffer_w = world.width; self.buffer_h = world.height; self.ui_frame.resize((world.width * world.height * 4) as usize, 0); 
+            let (t1, t2, t3, t4, t5, t6, t7, t8, bg) = Self::create_bind_group(&self.device, &self.bind_group_layout, world.width, world.height, &self.uniform_buffer, &self.tex_atlas);
+            self.tex_solid = t1; self.tex_custom = t2; self.tex_water = t3; self.tex_wave = t4; self.tex_fire = t5; self.tex_fuel = t6; self.tex_ui = t7; self.tex_wind = t8; self.bind_group = bg;
+        }
+
+        let time = world.frame_count as f32 * 0.05;
+        // ★ 将时间和活着的黑洞一起打包发给 GPU
+        let mut uniforms = ShaderUniforms {
+            time: world.frame_count as f32 * 0.05,
+            bh_count: world.active_blackholes.len().min(16) as u32,
+            pad1: 0, pad2: 0, bh_data: [0.0; 64],
+        };
+        for (i, bh) in world.active_blackholes.iter().take(16).enumerate() {
+            uniforms.bh_data[i * 4 + 0] = bh.0;
+            uniforms.bh_data[i * 4 + 1] = bh.1;
+            uniforms.bh_data[i * 4 + 2] = bh.2; // 白圈事件视界
+            uniforms.bh_data[i * 4 + 3] = bh.3; // 红圈引力场
+        }
+        let uniforms_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(&uniforms as *const _ as *const u8, std::mem::size_of::<ShaderUniforms>())
+        };
+        self.queue.write_buffer(&self.uniform_buffer, 0, uniforms_bytes);
+
+        let rb_s = Self::pad_and_copy(unsafe { std::slice::from_raw_parts(world.solid.as_ptr() as *const u8, world.solid.len()) }, world.width, world.height, 1, &mut self.buf_solid);
+        self.write_tex(&self.tex_solid, &self.buf_solid, rb_s, world.width, world.height);
+        let rb_c = Self::pad_and_copy(unsafe { std::slice::from_raw_parts(world.custom.as_ptr() as *const u8, world.custom.len() * 2) }, world.width, world.height, 2, &mut self.buf_custom);
+        self.write_tex(&self.tex_custom, &self.buf_custom, rb_c, world.width, world.height);
+        let rb_w = Self::pad_and_copy(unsafe { std::slice::from_raw_parts(world.water.as_ptr() as *const u8, world.water.len() * 4) }, world.width, world.height, 4, &mut self.buf_water);
+        self.write_tex(&self.tex_water, &self.buf_water, rb_w, world.width, world.height);
+        let rb_wv = Self::pad_and_copy(unsafe { std::slice::from_raw_parts(world.wave.as_ptr() as *const u8, world.wave.len() * 4) }, world.width, world.height, 4, &mut self.buf_wave);
+        self.write_tex(&self.tex_wave, &self.buf_wave, rb_wv, world.width, world.height);
+        let rb_f = Self::pad_and_copy(unsafe { std::slice::from_raw_parts(world.fire.as_ptr() as *const u8, world.fire.len() * 4) }, world.width, world.height, 4, &mut self.buf_fire);
+        self.write_tex(&self.tex_fire, &self.buf_fire, rb_f, world.width, world.height);
+        let rb_fl = Self::pad_and_copy(unsafe { std::slice::from_raw_parts(world.fuel.as_ptr() as *const u8, world.fuel.len() * 4) }, world.width, world.height, 4, &mut self.buf_fuel);
+        self.write_tex(&self.tex_fuel, &self.buf_fuel, rb_fl, world.width, world.height);
+        let rb_wind = Self::pad_and_copy(unsafe { std::slice::from_raw_parts(world.wind_vx.as_ptr() as *const u8, world.wind_vx.len() * 4) }, world.width, world.height, 4, &mut self.buf_wind);
+        self.write_tex(&self.tex_wind, &self.buf_wind, rb_wind, world.width, world.height);
+    }
+    
+    pub fn update_ui(&mut self) {
+        let rb_ui = Self::pad_and_copy(&self.ui_frame, self.buffer_w, self.buffer_h, 4, &mut self.buf_ui);
+        self.write_tex(&self.tex_ui, &self.buf_ui, rb_ui, self.buffer_w, self.buffer_h);
+        self.ui_frame.fill(0);
+    }
+
+    pub fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
+        let output = self.surface.get_current_texture()?;
+        let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Render Encoder") });
+        {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Main Render Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.05, g: 0.05, b: 0.08, a: 1.0 }), store: true } })], depth_stencil_attachment: None,
+            });
+            render_pass.set_pipeline(&self.render_pipeline);
+            render_pass.set_bind_group(0, &self.bind_group, &[]);
+            render_pass.draw(0..3, 0..1);
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+        output.present();
+        Ok(())
+    }
+}
+
+pub struct Texture { pub data: Vec<u8>, pub width: u32, pub height: u32 }
+impl Texture {
+    pub fn load(path: &str, fallback_color: [u8; 4]) -> Self {
+        if Path::new(path).exists() { if let Ok(img) = image::open(path) { let rgba = img.to_rgba8(); return Texture { data: rgba.into_raw(), width: img.width(), height: img.height() }; } }
         let mut data = Vec::with_capacity(16 * 16 * 4);
         for _ in 0..(16 * 16) { data.extend_from_slice(&fallback_color); }
         Texture { data, width: 16, height: 16 }
     }
-
-    pub fn get_pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        let px = x % self.width;
-        let py = y % self.height;
-        let i = ((py * self.width + px) as usize) * 4;
-        [self.data[i], self.data[i+1], self.data[i+2], self.data[i+3]]
-    }
+    pub fn get_pixel(&self, x: u32, y: u32) -> [u8; 4] { let px = x % self.width; let py = y % self.height; let i = ((py * self.width + px) as usize) * 4; [self.data[i], self.data[i+1], self.data[i+2], self.data[i+3]] }
 }
-
-pub struct TextureSystem {
-    pub map: HashMap<Solid, Texture>,
-}
-
+pub struct TextureSystem { pub map: HashMap<Solid, Texture> }
 impl TextureSystem {
-    pub fn new() -> Self {
-        let mut map = HashMap::new();
-        for solid in Solid::iter() {
-            if let Some(path) = solid.texture_path() {
-                map.insert(solid, Texture::load(path, solid.color()));
-            }
-        }
-        Self { map }
-    }
-
-    pub fn get_pixel_for(&self, solid: Solid, x: u32, y: u32) -> [u8; 4] {
-        if let Some(tex) = self.map.get(&solid) {
-            tex.get_pixel(x, y)
-        } else {
-            solid.color()
-        }
-    }
-}
-
-pub struct Renderer {
-    pub pixels: Pixels,
-    pub buffer_w: u32,
-    pub buffer_h: u32,
-    pub textures: TextureSystem,
-}
-
-impl Renderer {
-    pub fn resize_surface(&mut self, w: u32, h: u32) { self.pixels.resize_surface(w, h); }
-    pub fn resize_buffer(&mut self, w: u32, h: u32) { self.buffer_w = w; self.buffer_h = h; self.pixels.resize_buffer(w, h); }
-
-    fn fire_palette(t: f32) -> [u8; 4] {
-        let d = t * 2.0; 
-        let c1 = [0.05, 0.0, 0.0];      
-        let c2 = [0.6, 0.05, 0.0];      
-        let c3 = [1.0, 0.4, 0.05];      
-        let c4 = [1.0, 0.9, 0.3];       
-        let c5 = [1.0, 1.0, 1.0];       
-
-        let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
-            let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
-        let mix = |a: [f32; 3], b: [f32; 3], factor: f32| -> [f32; 3] {
-            [a[0] + (b[0] - a[0]) * factor, a[1] + (b[1] - a[1]) * factor, a[2] + (b[2] - a[2]) * factor]
-        };
-
-        let mut c = c1;
-        if d <= 0.3 { c = mix(c1, c2, smoothstep(0.0, 0.3, d)); } 
-        else if d <= 0.6 { c = mix(c2, c3, smoothstep(0.3, 0.6, d)); } 
-        else if d <= 0.9 { c = mix(c3, c4, smoothstep(0.6, 0.9, d)); } 
-        else { c = mix(c4, c5, smoothstep(0.9, 1.4, d)); }
-
-        [(c[0] * 255.0).clamp(0.0, 255.0) as u8, (c[1] * 255.0).clamp(0.0, 255.0) as u8, (c[2] * 255.0).clamp(0.0, 255.0) as u8, 255]
-    }
-
-    pub fn draw_world_masked(&mut self, world: &World) {
-        let frame = self.pixels.frame_mut();
-        let bw = self.buffer_w;
-        let bh = self.buffer_h;
-
-        // ★ 背景清黑，支持位移绘制
-        frame.chunks_exact_mut(4).for_each(|pixel| pixel.copy_from_slice(&[0, 0, 0, 255]));
-
-        let time = world.frame_count as f32 * 0.05;
-        
-        for y in 0..bh {
-            for x in 0..bw {
-                if x >= world.width || y >= world.height { continue; }
-                let i = (y * world.width + x) as usize;
-                let s = world.solid[i];
-
-                let mut draw_x = x as i32;
-                let mut draw_y = y as i32;
-                let mut base_color = [0, 0, 0, 0];
-                let mut should_draw = false;
-
-                if s != Solid::Empty {
-                    if s == Solid::Plant {
-                        let c_val = world.custom[i];
-                        let p_type = c_val >> 8;
-                        let height = (c_val & 0xFF) as f32;
-
-                        // ★ 修改这里：结合自然时间摇摆 和 真实的物理风速
-                        let local_wind = world.wind_vx[i]; 
-                        // 风速越大，偏置幅度越剧烈。配合高度形成“倒伏”效果
-                        let wind_sway = (time + x as f32 * 0.1).sin() * 1.5 + local_wind * 0.8; 
-                        let offset = wind_sway * (height * 0.15); 
-                        draw_x = (x as f32 + offset).round() as i32;
-
-                        base_color = match p_type {
-                            0 => [154, 205, 50, 255], 
-                            1 => [34, 139, 34, 255],  
-                            2 => [0, 100, 0, 255],    
-                            3 => [255, 105, 180, 255],
-                            4 => [255, 215, 0, 255],  
-                            _ => [0, 255, 0, 255],
-                        };
-                        
-                        if p_type < 3 {
-                            let gradient = 1.0 - (height * 0.05).min(0.5);
-                            base_color[0] = (base_color[0] as f32 * gradient) as u8;
-                            base_color[1] = (base_color[1] as f32 * gradient) as u8;
-                            base_color[2] = (base_color[2] as f32 * gradient) as u8;
-                        }
-
-                        if world.fuel[i] < 100.0 {
-                            let burn = (world.fuel[i] / 100.0).clamp(0.0, 1.0); 
-                            base_color[0] = (base_color[0] as f32 * burn) as u8;
-                            base_color[1] = (base_color[1] as f32 * burn) as u8;
-                            base_color[2] = (base_color[2] as f32 * burn) as u8;
-                        }
-                        should_draw = true;
-                    } else if s == Solid::Seed {
-                        let p_type = world.custom[i] >> 8;
-                        base_color = match p_type {
-                            0 => [154, 205, 50, 255],  
-                            1 => [34, 139, 34, 255],   
-                            2 => [0, 100, 0, 255],     
-                            _ => s.color(),
-                        };
-                        
-                        if world.fuel[i] < 100.0 {
-                            let burn = (world.fuel[i] / 100.0).clamp(0.0, 1.0); 
-                            base_color[0] = (base_color[0] as f32 * burn) as u8;
-                            base_color[1] = (base_color[1] as f32 * burn) as u8;
-                            base_color[2] = (base_color[2] as f32 * burn) as u8;
-                        }
-                        should_draw = true;
-                    } else {
-                        base_color = self.textures.get_pixel_for(s, x, y);
-
-                        let max_m = s.max_moisture();
-                        if max_m > 0.0 {
-                            let wetness = (world.water[i] / max_m).clamp(0.0, 1.0);
-                            if wetness > 0.0 {
-                                let darken_limit = if max_m >= 0.5 { 0.7 } else { 0.4 };
-                                let darken = 1.0 - (wetness.sqrt() * darken_limit); 
-                                base_color[0] = (base_color[0] as f32 * darken).max(10.0) as u8;
-                                base_color[1] = (base_color[1] as f32 * darken).max(10.0) as u8;
-                                base_color[2] = (base_color[2] as f32 * darken).max(10.0) as u8;
-                            }
-                        }
-
-                        if s.is_flammable() && world.fuel[i] < 100.0 {
-                            let burn = (100.0 - world.fuel[i]) / 100.0;
-                            base_color[0] = (base_color[0] as f32 * (1.0 - burn) + 210.0 * burn).min(255.0) as u8;
-                            base_color[1] = (base_color[1] as f32 * (1.0 - burn) + 210.0 * burn).min(255.0) as u8;
-                            base_color[2] = (base_color[2] as f32 * (1.0 - burn) + 210.0 * burn).min(255.0) as u8;
-                        } else if s == Solid::Hellrock && world.fuel[i] > 0.0 {
-                            base_color[0] = base_color[0].saturating_add(80);
-                            base_color[1] = base_color[1].saturating_add(30);
-                        }
-                        should_draw = true;
-                    }
-                } else if world.water[i] > 0.001 {
-                    let m = world.water[i];
-                    let mut t = 1.0 - (-m * 0.35).exp();
-                    t = (t + world.wave[i] * 0.10).clamp(0.0, 1.0);
-                    base_color = [(20.0 + 20.0 * t) as u8, (60.0 + 120.0 * t) as u8, (160.0 + 95.0 * t) as u8, 255];
-                    should_draw = true;
-                } else if world.fire[i] > 0.01 {
-                    base_color = Self::fire_palette(world.fire[i]);
-                    should_draw = true;
-                }
-
-                if should_draw && draw_x >= 0 && draw_x < bw as i32 && draw_y >= 0 && draw_y < bh as i32 {
-                    let pi = ((draw_y as u32 * bw + draw_x as u32) as usize) * 4;
-                    if pi + 4 <= frame.len() {
-                        frame[pi..pi + 4].copy_from_slice(&base_color);
-                    }
-                }
-            }
-        }
-
-        // ==========================================
-        // ★ 叠加渲染：真正的风场气流 (加法混合发光)
-        // ==========================================
-        for &(px, py, life) in &world.wind_particles {
-            let ix = px as i32;
-            let iy = py as i32;
-            if ix >= 0 && iy >= 0 && ix < bw as i32 && iy < bh as i32 {
-                let idx = (iy as u32 * bw + ix as u32) as usize;
-                let wx = world.wind_vx[idx];
-                let wy = world.wind_vy[idx];
-                let speed = (wx * wx + wy * wy).sqrt();
-                
-                let tail_len = (speed * 1.5).clamp(1.0, 10.0) as i32;
-                let alpha = (life * 8.0).clamp(0.0, 255.0) as u8;
-                
-                for t in 0..tail_len {
-                    let tx = ix - (wx * t as f32 * 0.15) as i32;
-                    let ty = iy - (wy * t as f32 * 0.15) as i32;
-                    
-                    if tx >= 0 && ty >= 0 && tx < bw as i32 && ty < bh as i32 {
-                        let pi = ((ty as u32 * bw + tx as u32) as usize) * 4;
-                        if pi + 4 <= frame.len() {
-                            let r = frame[pi].saturating_add(alpha / 4);
-                            let g = frame[pi + 1].saturating_add((alpha as f32 * 0.6) as u8);
-                            let b = frame[pi + 2].saturating_add(alpha);
-                            
-                            frame[pi..pi + 4].copy_from_slice(&[r, g, b, 255]);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    pub fn new() -> Self { let mut map = HashMap::new(); for solid in Solid::iter() { if let Some(path) = solid.texture_path() { map.insert(solid, Texture::load(path, solid.color())); } } Self { map } }
+    pub fn get_pixel_for(&self, solid: Solid, x: u32, y: u32) -> [u8; 4] { if let Some(tex) = self.map.get(&solid) { tex.get_pixel(x, y) } else { solid.color() } }
 }
