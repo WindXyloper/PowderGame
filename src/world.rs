@@ -388,7 +388,7 @@ impl World {
         self.update_wind();   
         
         // 2. 检查有没有悬空的水，把它剥离成自由落体的 WaterDrop
-        self.convert_falling_water(); 
+        // self.convert_falling_water(); 
         
         // 3. 动力学引擎介入：让所有的粉末、沙子，以及刚才产生的 WaterDrop 进行下落、受风吹飞和碰撞检测
         self.update_kinematics();
@@ -597,32 +597,27 @@ impl World {
                                     self.wave_v[i] += vx * 0.05; 
                                 }
 
-                                // if speed > 2.0 {
-                                //     let abs_vx = (vx * 0.25).abs();
-                                //     let move_x = (abs_vx.floor() as i32 + if rng.gen_range(0.0..1.0) < abs_vx.fract() { 1 } else { 0 }) * vx.signum() as i32;
-                                //     let abs_vy = (vy * 0.25).abs();
-                                //     let move_y = (abs_vy.floor() as i32 + if rng.gen_range(0.0..1.0) < abs_vy.fract() { 1 } else { 0 }) * vy.signum() as i32;
-
-                                //     let tx = x as i32 + move_x;
-                                //     let ty = y as i32 + move_y;
-
-                                //     if (tx != x as i32 || ty != y as i32) && self.in_bounds(tx, ty) {
-                                //         let ti = self.idx(tx as u32, ty as u32);
-                                //         if self.solid[ti] == Solid::Empty {
-                                //             let spray_factor = (speed / 15.0).clamp(0.0, 1.0);
-                                //             let amount = self.water[i] * 0.4 * spray_factor;
-                                //             if amount > 0.05 {
-                                //                 // ★ 直接将撕裂的水化作 WaterDrop 实体吹飞！
-                                //                 self.solid[ti] = Solid::WaterDrop;
-                                //                 self.custom[ti] = (amount * 100.0).clamp(0.0, 500.0) as u16;
-                                //                 self.solid_vx[ti] = vx * 0.6; // 继承风速
-                                //                 self.solid_vy[ti] = vy * 0.6;
-                                //                 self.water[i] -= amount; 
-                                //                 self.updated[ti] = true;
-                                //             }
-                                //         }
-                                //     }
-                                // }
+                                // ★ 你的新想法：风力抽取质量，转化成粒子水飞出！
+                                if speed > 3.0 && self.solid[i] == Solid::Empty { // 风速大于3，且本网格没有固体粉末
+                                    let spray_factor = (speed / 15.0).clamp(0.0, 1.0);
+                                    let amount = self.water[i] * 0.4 * spray_factor; // 根据风力决定抽走多少水
+                                    
+                                    if amount > 0.05 {
+                                        // 顺着风向找个相邻空位生成飞沫粒子
+                                        let tx = (x as i32 + vx.signum() as i32).clamp(0, w as i32 - 1);
+                                        let ty = (y as i32 + vy.signum() as i32).clamp(0, h as i32 - 1);
+                                        let ti = self.idx(tx as u32, ty as u32);
+                                        
+                                        if self.solid[ti] == Solid::Empty {
+                                            self.solid[ti] = Solid::WaterDrop;
+                                            self.custom[ti] = (amount * 100.0).clamp(0.0, 500.0) as u16; // 封装质量
+                                            self.solid_vx[ti] = vx * 0.6; // 沿着风向高速飞出
+                                            self.solid_vy[ti] = vy * 0.6;
+                                            self.water[i] -= amount;      // ★ 严格扣除质量
+                                            self.updated[ti] = true;
+                                        }
+                                    }
+                                }
                             }
 
                             // 3. 吹偏火焰与风助火势
@@ -843,7 +838,7 @@ impl World {
                                 let amt = self.custom[i] as f32 / 100.0;
                                 self.solid[i] = Solid::Empty;
                                 self.custom[i] = 0;
-                                self.water[i] = (self.water[i] + amt).min(5.0); // 释放水量
+                                self.water[i] += amt;
                                 self.water_vx[i] = vx * 0.5; // 动能传递
                                 self.water_vy[i] = vy * 0.5;
                                 self.wave_v[i] += amt * 0.5 + vy * 0.2; // 激起浪花
@@ -979,7 +974,7 @@ impl World {
                                     let amt = self.custom[ti] as f32 / 100.0;
                                     self.solid[ti] = Solid::Empty;
                                     self.custom[ti] = 0;
-                                    self.water[ti] = (self.water[ti] + amt).min(5.0);
+                                    self.water[ti] += amt;
                                     self.wave_v[ti] += amt * 0.2;
                                 }
                             } else {
@@ -989,7 +984,7 @@ impl World {
                                     let amt = self.custom[i] as f32 / 100.0;
                                     self.solid[i] = Solid::Empty;
                                     self.custom[i] = 0;
-                                    self.water[i] = (self.water[i] + amt).min(5.0);
+                                    self.water[i] += amt;
                                 }
                             }
                         }
