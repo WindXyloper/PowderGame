@@ -4,299 +4,304 @@ use strum::IntoEnumIterator;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
-    Brush,
-    Eraser,
+    Brush, Eraser, Picker, Bucket, Flashlight,
+}
+
+// ★ UI 向外抛出的系统指令包
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WindowAction {
+    None, ToggleFullscreen, SetResolution(u32, u32), ExitGame, ClearWorld,
+}
+
+// ★ 资产解耦：未来这里可以很方便地映射到 assets 文件夹的 PNG
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IconType {
+    Gear, Brush, Eraser, Picker, Bucket, Flashlight, Trash, ArrowL, ArrowR
 }
 
 #[derive(Clone)]
 pub struct UiState {
-    pub show_settings: bool,
-    pub show_palette: bool,
     pub tool: Tool,
     pub selected: Material,
     pub hovered: Option<Material>,
-    pub brush_diameter: u32,
-    pub palette_scroll: f32,
+    
+    pub left_open: bool, pub right_open: bool, pub modal_open: bool,
+    pub confirm_trash: bool, // 二次确认弹窗
+    pub flashlight_on: bool, // ★ 新增：手电筒开关状态
+    
+    pub show_fps: bool, pub show_wind: bool, pub show_heatmap: bool,
+    pub time_scale: f32, pub brush_diameter: u32, pub palette_scroll: f32,
+    pub fps: u32, pub target_fps: u32, 
 
-    pub fps: u32,             
-    pub time_scale: f32,      
-    pub target_fps: u32,      // ★ 新增：最高帧率目标 (0 代表无限)
-
-    dragging_slider: bool,
-    dragging_time_slider: bool, 
+    pub window_action: WindowAction, pub is_fullscreen: bool, res_index: usize,
+    dragging_slider: bool, dragging_time: bool,
 }
+
+const RESOLUTIONS: [(u32, u32); 4] = [(800, 600), (1280, 720), (1600, 900), (1920, 1080)];
 
 #[derive(Clone, Copy)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+struct Rect { x: i32, y: i32, w: i32, h: i32 }
+impl Rect { 
+    fn contains(self, px: i32, py: i32) -> bool { 
+        px >= self.x && py >= self.y && px < self.x + self.w && py < self.y + self.h 
+    } 
 }
-impl Rect {
-    fn contains(self, px: i32, py: i32) -> bool {
-        px >= self.x && py >= self.y && px < self.x + self.w && py < self.y + self.h
-    }
-}
-
-struct Layout {
-    settings_btn: Rect,
-    palette_btn: Rect,
-    settings_panel: Rect,
-    tool_brush: Rect,
-    tool_eraser: Rect,
-    slider: Rect,
-    time_slider: Rect, 
-    fps_btn: Rect,     // ★ 新增：FPS 设置按钮
-    palette_panel: Rect,
-}
-
-const BRUSH_MIN: u32 = 1;
-const BRUSH_MAX: u32 = 51;
-
-const PAL_SW: i32 = 24;   
-const PAL_GAP: i32 = 8;   
-const PAL_COLS: i32 = 3; 
 
 impl UiState {
     pub fn new() -> Self {
         Self {
-            show_settings: false,
-            show_palette: false,
-            tool: Tool::Brush,
-            selected: Material::Sand,
-            hovered: None,
-            brush_diameter: 9,
-            palette_scroll: 0.0,
-            fps: 0,
-            time_scale: 1.0,
-            target_fps: 60, // ★ 默认锁 60 帧，省电又稳定
-            dragging_slider: false,
-            dragging_time_slider: false,
+            tool: Tool::Brush, selected: Material::Sand, hovered: None,
+            left_open: true, right_open: true, modal_open: false, confirm_trash: false,
+            flashlight_on: true, 
+            show_fps: true, show_wind: false, show_heatmap: false,
+            time_scale: 1.0, brush_diameter: 9, palette_scroll: 0.0, fps: 0,
+            target_fps: 60, 
+            window_action: WindowAction::None, is_fullscreen: false, res_index: 0,
+            dragging_slider: false, dragging_time: false,
         }
     }
 
-    fn layout(&self, bw: u32) -> Layout {
-        let bw_i = bw as i32;
-
-        let settings_btn = Rect { x: 6, y: 6, w: 48, h: 16 };
-        let palette_btn = Rect { x: bw_i - 6 - 48, y: 6, w: 48, h: 16 };
-
-        // ★ 面板再次加高以容纳新按钮
-        let settings_panel = Rect { x: 6, y: 28, w: 170, h: 146 };
-        let tool_brush = Rect { x: 12, y: 44, w: 72, h: 18 };
-        let tool_eraser = Rect { x: 90, y: 44, w: 72, h: 18 };
-        let slider = Rect { x: 12, y: 76, w: 150, h: 12 };
-        let time_slider = Rect { x: 12, y: 104, w: 150, h: 12 };
-        let fps_btn = Rect { x: 12, y: 132, w: 100, h: 18 }; // ★ FPS 循环按钮
-
-        let cols_used = PAL_COLS.max(1);
-        let panel_w = PAL_GAP + cols_used * (PAL_SW + PAL_GAP);
-        let panel_h = 120; 
-
-        let palette_panel = Rect { x: bw_i - 6 - panel_w, y: 28, w: panel_w, h: panel_h };
-
-        Layout {
-            settings_btn, palette_btn, settings_panel,
-            tool_brush, tool_eraser, slider, time_slider, fps_btn, palette_panel,
-        }
-    }
+    pub fn clear_action(&mut self) { self.window_action = WindowAction::None; }
 
     fn max_scroll(&self) -> f32 {
-        let mat_count = Material::iter().count() as i32;
-        let rows = (mat_count + PAL_COLS - 1) / PAL_COLS;
-        let content_h = PAL_GAP + rows * (PAL_SW + PAL_GAP);
-        let visible_h = 120 - 16;
-        (content_h - visible_h).max(0) as f32
+        let rows = (Material::iter().count() as i32 + 1) / 2;
+        let content_h = 8 + rows * (24 + 8);
+        (content_h - 180).max(0) as f32
     }
-
+    
     pub fn on_scroll(&mut self, dy: f32) {
-        if self.show_palette {
+        if self.right_open && !self.modal_open {
             self.palette_scroll = (self.palette_scroll - dy * 15.0).clamp(0.0, self.max_scroll());
         }
     }
 
-    fn palette_swatch_rect(&self, panel: Rect, idx: i32) -> Rect {
-        let col = idx % PAL_COLS;
-        let row = idx / PAL_COLS;
-        Rect {
-            x: panel.x + PAL_GAP + col * (PAL_SW + PAL_GAP),
-            y: panel.y + PAL_GAP + row * (PAL_SW + PAL_GAP) - self.palette_scroll as i32,
-            w: PAL_SW,
-            h: PAL_SW,
-        }
-    }
+    pub fn on_mouse_down(&mut self, px: i32, py: i32, bw: u32, bh: u32) -> bool {
+        let bwi = bw as i32; let bhi = bh as i32;
 
-    fn update_slider(&mut self, px: i32, slider: Rect) {
-        let t = ((px - slider.x) as f32 / (slider.w.max(1) as f32)).clamp(0.0, 1.0);
-        let v = (BRUSH_MIN as f32 + t * (BRUSH_MAX - BRUSH_MIN) as f32).round() as u32;
-        self.brush_diameter = v.max(BRUSH_MIN).min(BRUSH_MAX);
-    }
-
-    fn update_time_slider(&mut self, px: i32, slider: Rect) {
-        let t = ((px - slider.x) as f32 / (slider.w.max(1) as f32)).clamp(0.0, 1.0);
-        self.time_scale = (t * 10.0 * 10.0).round() / 10.0;
-    }
-
-    pub fn on_mouse_down(&mut self, px: i32, py: i32, bw: u32) -> bool {
-        let l = self.layout(bw);
-
-        if l.settings_btn.contains(px, py) {
-            self.show_settings = !self.show_settings;
-            if self.show_settings { self.show_palette = false; }
-            return true;
-        }
-        if l.palette_btn.contains(px, py) {
-            self.show_palette = !self.show_palette;
-            if self.show_palette { self.show_settings = false; }
-            return true;
-        }
-
-        if self.show_settings && l.settings_panel.contains(px, py) {
-            if l.tool_brush.contains(px, py) { self.tool = Tool::Brush; return true; }
-            if l.tool_eraser.contains(px, py) { self.tool = Tool::Eraser; return true; }
+        // 1. 模态窗口拦截
+        if self.modal_open {
+            let mx = bwi / 2 - 110; let my = bhi / 2 - 80;
+            let m_rect = Rect { x: mx, y: my, w: 220, h: 160 };
             
-            // ★ 点击切换 FPS
-            if l.fps_btn.contains(px, py) {
-                self.target_fps = match self.target_fps {
-                    30 => 60,
-                    60 => 144,
-                    144 => 0,
-                    _ => 30,
-                };
-                return true;
-            }
-
-            if l.slider.contains(px, py) {
-                self.dragging_slider = true;
-                self.update_slider(px, l.slider);
-                return true;
-            }
-            if l.time_slider.contains(px, py) {
-                self.dragging_time_slider = true;
-                self.update_time_slider(px, l.time_slider);
-                return true;
-            }
-            return true;
-        }
-
-        if self.show_palette && l.palette_panel.contains(px, py) {
-            let clip_y_min = l.palette_panel.y;
-            let clip_y_max = l.palette_panel.y + l.palette_panel.h - 16;
-            
-            if py < clip_y_max {
-                for (idx, mat) in Material::iter().enumerate() {
-                    let r = self.palette_swatch_rect(l.palette_panel, idx as i32);
-                    if r.contains(px, py) && py >= clip_y_min {
-                        self.selected = mat;
-                        return true;
-                    }
+            if m_rect.contains(px, py) {
+                let btn_fps = Rect { x: mx+12, y: my+32, w: 80, h: 16 };
+                if btn_fps.contains(px, py) { self.show_fps = !self.show_fps; }
+                
+                let btn_heat = Rect { x: mx+100, y: my+32, w: 80, h: 16 };
+                if btn_heat.contains(px, py) { self.show_heatmap = !self.show_heatmap; }
+                
+                let btn_wind = Rect { x: mx+12, y: my+52, w: 80, h: 16 };
+                if btn_wind.contains(px, py) { self.show_wind = !self.show_wind; }
+                
+                let btn_target_fps = Rect { x: mx+100, y: my+52, w: 80, h: 16 };
+                if btn_target_fps.contains(px, py) {
+                    self.target_fps = match self.target_fps { 30 => 60, 60 => 144, 144 => 0, _ => 30 };
                 }
+                
+                let t_slider = Rect { x: mx+12, y: my+76, w: 196, h: 12 };
+                if t_slider.contains(px, py) { self.dragging_time = true; self.time_scale = (((px - t_slider.x) as f32 / t_slider.w as f32) * 10.0).clamp(0.0, 10.0); }
+                
+                let btn_fs = Rect { x: mx+12, y: my+100, w: 80, h: 16 };
+                if btn_fs.contains(px, py) { self.window_action = WindowAction::ToggleFullscreen; }
+                
+                let btn_res = Rect { x: mx+100, y: my+100, w: 108, h: 16 };
+                if !self.is_fullscreen && btn_res.contains(px, py) {
+                    self.res_index = (self.res_index + 1) % RESOLUTIONS.len();
+                    let (rw, rh) = RESOLUTIONS[self.res_index];
+                    self.window_action = WindowAction::SetResolution(rw, rh);
+                }
+                
+                let btn_resume = Rect { x: mx+12, y: my+128, w: 80, h: 16 };
+                if btn_resume.contains(px, py) { self.modal_open = false; }
+                
+                let btn_exit = Rect { x: mx+128, y: my+128, w: 80, h: 16 };
+                if btn_exit.contains(px, py) { self.window_action = WindowAction::ExitGame; }
             }
             return true; 
         }
 
+        // 垃圾桶确认弹窗
+        if self.confirm_trash {
+            let cx = bwi / 2 - 80; let cy = bhi / 2 - 40;
+            let c_rect = Rect { x: cx, y: cy, w: 160, h: 80 };
+            if c_rect.contains(px, py) {
+                let btn_yes = Rect { x: cx+12, y: cy+50, w: 60, h: 16 };
+                if btn_yes.contains(px, py) {
+                    self.window_action = WindowAction::ClearWorld;
+                    self.confirm_trash = false;
+                }
+                let btn_no = Rect { x: cx+88, y: cy+50, w: 60, h: 16 };
+                if btn_no.contains(px, py) {
+                    self.confirm_trash = false;
+                }
+            }
+            return true;
+        }
+
+        // 2. 左侧工具栏
+        let l_btn = Rect { x: if self.left_open { 32 } else { 0 }, y: 20, w: 12, h: 24 };
+        if l_btn.contains(px, py) { self.left_open = !self.left_open; return true; }
+
+        let l_panel = Rect { x: 0, y: 20, w: 32, h: 220 }; 
+        if self.left_open && l_panel.contains(px, py) {
+            let idx = (py - 20) / 28;
+            match idx {
+                0 => self.modal_open = true,
+                1 => self.tool = Tool::Brush,
+                2 => self.tool = Tool::Eraser,
+                3 => self.tool = Tool::Picker,
+                4 => self.tool = Tool::Bucket,
+                5 => self.tool = Tool::Flashlight,
+                6 => self.confirm_trash = true, 
+                _ => {}
+            }
+            return true;
+        }
+
+        if self.left_open && (self.tool == Tool::Brush || self.tool == Tool::Eraser) {
+            let slider = Rect { x: 8, y: bhi - 40, w: 100, h: 16 };
+            if slider.contains(px, py) {
+                self.dragging_slider = true;
+                self.brush_diameter = (((px - slider.x) as f32 / slider.w as f32).clamp(0.0, 1.0) * 50.0 + 1.0) as u32;
+                return true;
+            }
+        }
+
+        // 3. 右侧材质栏
+        let r_btn = Rect { x: bwi - (if self.right_open { 76 } else { 12 }), y: 20, w: 12, h: 24 };
+        if r_btn.contains(px, py) { self.right_open = !self.right_open; return true; }
+
+        if self.right_open {
+            let r_rect = Rect { x: bwi - 64, y: 20, w: 64, h: 180 };
+            if r_rect.contains(px, py) {
+                for (idx, mat) in Material::iter().enumerate() {
+                    let col = idx as i32 % 2; let row = idx as i32 / 2;
+                    let sw_r = Rect { x: bwi - 64 + 8 + col * 28, y: 20 + 8 + row * 28 - self.palette_scroll as i32, w: 24, h: 24 };
+                    if sw_r.y >= 20 && sw_r.y + 24 <= 200 && sw_r.contains(px, py) {
+                        self.selected = mat; return true;
+                    }
+                }
+                return true;
+            }
+        }
         false
     }
 
-    pub fn on_mouse_move(&mut self, px: i32, py: i32, bw: u32) -> bool {
-        let l = self.layout(bw);
+    pub fn on_mouse_move(&mut self, px: i32, py: i32, bw: u32, bh: u32) -> bool {
+        let bwi = bw as i32; let bhi = bh as i32;
         self.hovered = None;
 
-        if self.show_palette && l.palette_panel.contains(px, py) {
-            let clip_y_min = l.palette_panel.y;
-            let clip_y_max = l.palette_panel.y + l.palette_panel.h - 16;
-            if py < clip_y_max {
+        if self.modal_open {
+            if self.dragging_time {
+                let mx = bwi / 2 - 110; let my = bhi / 2 - 80;
+                let t_slider = Rect { x: mx+12, y: my+76, w: 196, h: 12 };
+                self.time_scale = (((px - t_slider.x) as f32 / t_slider.w as f32).clamp(0.0, 1.0) * 10.0);
+            }
+            return true;
+        }
+
+        if self.left_open && self.dragging_slider {
+            let slider = Rect { x: 8, y: bhi - 40, w: 100, h: 16 };
+            self.brush_diameter = (((px - slider.x) as f32 / slider.w as f32).clamp(0.0, 1.0) * 50.0 + 1.0) as u32;
+            return true;
+        }
+
+        if self.right_open {
+            let r_rect = Rect { x: bwi - 64, y: 20, w: 64, h: 180 };
+            if r_rect.contains(px, py) {
                 for (idx, mat) in Material::iter().enumerate() {
-                    let r = self.palette_swatch_rect(l.palette_panel, idx as i32);
-                    if r.contains(px, py) && py >= clip_y_min {
+                    let col = idx as i32 % 2; let row = idx as i32 / 2;
+                    let sw_r = Rect { x: bwi - 64 + 8 + col * 28, y: 20 + 8 + row * 28 - self.palette_scroll as i32, w: 24, h: 24 };
+                    if sw_r.y >= 20 && sw_r.y + 24 <= 200 && sw_r.contains(px, py) {
                         self.hovered = Some(mat);
                     }
                 }
             }
         }
-
-        if self.dragging_slider {
-            self.update_slider(px, l.slider);
-            return true;
-        }
-        if self.dragging_time_slider {
-            self.update_time_slider(px, l.time_slider);
-            return true;
-        }
         false
     }
 
-    pub fn on_mouse_up(&mut self) {
-        self.dragging_slider = false;
-        self.dragging_time_slider = false;
-    }
+    pub fn on_mouse_up(&mut self) { self.dragging_slider = false; self.dragging_time = false; }
 
-    pub fn hit_test(&self, px: i32, py: i32, bw: u32) -> bool {
-        let l = self.layout(bw);
-        if l.settings_btn.contains(px, py) || l.palette_btn.contains(px, py) { return true; }
-        if self.show_settings && l.settings_panel.contains(px, py) { return true; }
-        if self.show_palette && l.palette_panel.contains(px, py) { return true; }
+    pub fn hit_test(&self, px: i32, py: i32, bw: u32, bh: u32) -> bool {
+        if self.modal_open || self.confirm_trash { return true; }
+        let bwi = bw as i32; let bhi = bh as i32;
+        
+        let l_btn = Rect { x: if self.left_open { 32 } else { 0 }, y: 20, w: 12, h: 24 };
+        if l_btn.contains(px, py) { return true; }
+        
+        let l_panel = Rect { x: 0, y: 20, w: 32, h: 220 };
+        if self.left_open && l_panel.contains(px, py) { return true; }
+        
+        let slider = Rect { x: 8, y: bhi - 40, w: 100, h: 16 };
+        if self.left_open && (self.tool == Tool::Brush || self.tool == Tool::Eraser) && slider.contains(px, py) { return true; }
+        
+        let r_btn = Rect { x: bwi - (if self.right_open { 76 } else { 12 }), y: 20, w: 12, h: 24 };
+        if r_btn.contains(px, py) { return true; }
+        
+        let r_panel = Rect { x: bwi - 64, y: 20, w: 64, h: 180 };
+        if self.right_open && r_panel.contains(px, py) { return true; }
+        
         false
     }
 
     pub fn draw(&self, frame: &mut [u8], bw: u32, bh: u32, textures: &TextureSystem) {
-        let l = self.layout(bw);
+        let bwi = bw as i32; let bhi = bh as i32;
 
-        fill_rect(frame, bw, bh, Rect { x: 0, y: 0, w: bw as i32, h: 28 }, [20, 20, 20, 255]);
-        button(frame, bw, bh, l.settings_btn, "SET", self.show_settings);
-        button(frame, bw, bh, l.palette_btn, "PAL", self.show_palette);
+        if self.show_fps { draw_text(frame, bw, bh, 8, 8, &format!("FPS {}", self.fps), [255, 255, 0, 255]); }
 
-        if self.show_settings {
-            fill_rect(frame, bw, bh, l.settings_panel, [32, 32, 32, 255]);
-            stroke_rect(frame, bw, bh, l.settings_panel, [120, 120, 120, 255]);
+        // 绘制左侧栏
+        let l_btn = Rect { x: if self.left_open { 32 } else { 0 }, y: 20, w: 12, h: 24 };
+        fill_rect(frame, bw, bh, l_btn, [40, 40, 40, 255]);
+        draw_icon(frame, bw, bh, l_btn.x + 1, l_btn.y + 6, if self.left_open { IconType::ArrowL } else { IconType::ArrowR });
+        
+        if self.left_open {
+            fill_rect(frame, bw, bh, Rect { x: 0, y: 20, w: 32, h: 220 }, [32, 32, 32, 220]);
+            let icons = [IconType::Gear, IconType::Brush, IconType::Eraser, IconType::Picker, IconType::Bucket, IconType::Flashlight, IconType::Trash];
+            let active_idx = match self.tool { Tool::Brush=>1, Tool::Eraser=>2, Tool::Picker=>3, Tool::Bucket=>4, Tool::Flashlight=>5 };
             
-            draw_text(frame, bw, bh, l.settings_panel.x + 8, l.settings_panel.y + 8, &format!("FPS {}", self.fps), [255, 255, 0, 255]);
+            for (i, icon) in icons.iter().enumerate() {
+                let r = Rect { x: 4, y: 24 + i as i32 * 28, w: 24, h: 24 };
+                if i > 0 && i < 6 && active_idx == i { 
+                    fill_rect(frame, bw, bh, r, [80, 80, 80, 255]); stroke_rect(frame, bw, bh, r, [200, 200, 200, 255]); 
+                } else { 
+                    fill_rect(frame, bw, bh, r, [50, 50, 50, 255]); stroke_rect(frame, bw, bh, r, [100, 100, 100, 255]); 
+                }
+                draw_icon(frame, bw, bh, r.x + 7, r.y + 7, *icon);
+            }
 
-            button(frame, bw, bh, l.tool_brush, "BR", self.tool == Tool::Brush);
-            button(frame, bw, bh, l.tool_eraser, "ER", self.tool == Tool::Eraser);
-
-            // 画笔大小
-            fill_rect(frame, bw, bh, l.slider, [50, 50, 50, 255]);
-            stroke_rect(frame, bw, bh, l.slider, [110, 110, 110, 255]);
-            let t = (self.brush_diameter.saturating_sub(BRUSH_MIN)) as f32 / (BRUSH_MAX - BRUSH_MIN) as f32;
-            let knob_x = l.slider.x + (t * (l.slider.w as f32)).round() as i32;
-            fill_rect(frame, bw, bh, Rect { x: knob_x - 2, y: l.slider.y - 2, w: 5, h: l.slider.h + 4 }, [220, 220, 220, 255]);
-            draw_text(frame, bw, bh, l.settings_panel.x + 12, l.slider.y - 9, &format!("SIZE {:02}", self.brush_diameter.min(99)), [230, 230, 230, 255]);
-
-            // 时间流速
-            fill_rect(frame, bw, bh, l.time_slider, [50, 50, 50, 255]);
-            stroke_rect(frame, bw, bh, l.time_slider, [110, 110, 110, 255]);
-            let tt = self.time_scale / 10.0;
-            let time_knob_x = l.time_slider.x + (tt * (l.time_slider.w as f32)).round() as i32;
-            fill_rect(frame, bw, bh, Rect { x: time_knob_x - 2, y: l.time_slider.y - 2, w: 5, h: l.time_slider.h + 4 }, [255, 100, 100, 255]);
-            draw_text(frame, bw, bh, l.settings_panel.x + 12, l.time_slider.y - 9, &format!("SPD {:.1}", self.time_scale), [255, 150, 150, 255]);
-
-            // ★ FPS 设置按钮
-            let fps_text = if self.target_fps == 0 { "MAX UNL".to_string() } else { format!("MAX {}", self.target_fps) };
-            button(frame, bw, bh, l.fps_btn, &fps_text, false);
+            if self.tool == Tool::Brush || self.tool == Tool::Eraser {
+                let slider = Rect { x: 8, y: bhi - 40, w: 100, h: 16 };
+                fill_rect(frame, bw, bh, slider, [50, 50, 50, 200]); stroke_rect(frame, bw, bh, slider, [120, 120, 120, 255]);
+                let knob_x = slider.x + ((self.brush_diameter as f32 / 50.0) * slider.w as f32) as i32;
+                fill_rect(frame, bw, bh, Rect { x: knob_x - 2, y: slider.y - 2, w: 5, h: 20 }, [220, 220, 220, 255]);
+                draw_text(frame, bw, bh, slider.x + 4, slider.y - 8, &format!("SIZE {:02}", self.brush_diameter), [200, 200, 200, 255]);
+            }
         }
 
-        if self.show_palette {
-            fill_rect(frame, bw, bh, l.palette_panel, [32, 32, 32, 255]);
-            stroke_rect(frame, bw, bh, l.palette_panel, [120, 120, 120, 255]);
+        // 绘制右侧栏
+        let r_btn = Rect { x: bwi - (if self.right_open { 76 } else { 12 }), y: 20, w: 12, h: 24 };
+        fill_rect(frame, bw, bh, r_btn, [40, 40, 40, 255]);
+        draw_icon(frame, bw, bh, r_btn.x + 1, r_btn.y + 6, if self.right_open { IconType::ArrowR } else { IconType::ArrowL });
 
-            let clip_y_min = l.palette_panel.y;
-            let clip_y_max = l.palette_panel.y + l.palette_panel.h - 16;
-
+        if self.right_open {
+            let clip_y_min = 20; let clip_y_max = 200;
+            fill_rect(frame, bw, bh, Rect { x: bwi - 64, y: 20, w: 64, h: 180 }, [32, 32, 32, 220]);
+            
             for (idx, mat) in Material::iter().enumerate() {
-                let r = self.palette_swatch_rect(l.palette_panel, idx as i32);
-                if r.y + r.h > clip_y_min && r.y < clip_y_max {
-                    let mut cr = r;
-                    if cr.y < clip_y_min { cr.h -= clip_y_min - cr.y; cr.y = clip_y_min; }
-                    if cr.y + cr.h > clip_y_max { cr.h = clip_y_max - cr.y; }
+                let col = idx as i32 % 2; let row = idx as i32 / 2;
+                let cr = Rect { x: bwi - 64 + 8 + col * 28, y: 20 + 8 + row * 28 - self.palette_scroll as i32, w: 24, h: 24 };
+                
+                if cr.y + cr.h > clip_y_min && cr.y < clip_y_max {
+                    let start_y = cr.y.max(clip_y_min);
+                    let end_y = (cr.y + cr.h).min(clip_y_max);
                     
-                    if cr.h > 0 {
-                        for py in cr.y..(cr.y + cr.h) {
+                    if end_y > start_y {
+                        for py in start_y..end_y {
                             for px in cr.x..(cr.x + cr.w) {
-                                if px >= 0 && py >= 0 && (px as u32) < bw && (py as u32) < bh {
-                                    let tex_px = (px - r.x) as u32; 
-                                    let tex_py = (py - r.y) as u32;
+                                if px >= 0 && (px as u32) < bw && (py as u32) < bh {
+                                    let tex_px = (px - cr.x) as u32;
+                                    let tex_py = (py - cr.y) as u32;
                                     
                                     let c = if let Some(solid) = mat.to_solid() {
                                         textures.get_pixel_for(solid, tex_px, tex_py)
@@ -304,77 +309,121 @@ impl UiState {
                                         mat.preview_color()
                                     };
                                     
-                                    let i = ((py as u32 * bw + px as u32) as usize) * 4;
-                                    // ★ UI 调色盘 Alpha 过滤：只画不透明的部分
-                                    if c[3] > 128 {
+                                    if c[3] > 128 { 
+                                        let i = ((py as u32 * bw + px as u32) as usize) * 4;
                                         frame[i..i+4].copy_from_slice(&c);
                                     }
                                 }
                             }
                         }
-
-                        if self.selected == mat {
-                            stroke_rect(frame, bw, bh, cr, [255, 255, 255, 255]);
-                        } else if self.hovered == Some(mat) {
-                            stroke_rect(frame, bw, bh, cr, [180, 180, 180, 255]);
-                        } else {
-                            stroke_rect(frame, bw, bh, cr, [90, 90, 90, 255]);
-                        }
+                        
+                        let draw_r = Rect { x: cr.x, y: start_y, w: cr.w, h: end_y - start_y };
+                        if self.selected == mat { stroke_rect(frame, bw, bh, draw_r, [255, 255, 255, 255]); }
+                        else if self.hovered == Some(mat) { stroke_rect(frame, bw, bh, draw_r, [180, 180, 180, 255]); }
+                        else { stroke_rect(frame, bw, bh, draw_r, [80, 80, 80, 255]); }
                     }
                 }
             }
+            let label = Rect { x: bwi - 64, y: 200, w: 64, h: 16 };
+            fill_rect(frame, bw, bh, label, [20, 20, 20, 255]);
+            let name = self.hovered.unwrap_or(self.selected).name();
+            draw_text(frame, bw, bh, label.x + 4, label.y + 6, name, [255, 200, 0, 255]);
+        }
 
-            let label_bg = Rect { x: l.palette_panel.x, y: clip_y_max, w: l.palette_panel.w, h: 16 };
-            fill_rect(frame, bw, bh, label_bg, [20, 20, 20, 255]);
-            stroke_rect(frame, bw, bh, label_bg, [120, 120, 120, 255]);
+        // 垃圾桶二次确认弹窗
+        if self.confirm_trash {
+            for i in (0..(bw * bh * 4) as usize).step_by(4) {
+                frame[i] = frame[i] / 2; frame[i+1] = frame[i+1] / 2; frame[i+2] = frame[i+2] / 2;
+            }
+            let cx = bwi / 2 - 80; let cy = bhi / 2 - 40;
+            let c_rect = Rect { x: cx, y: cy, w: 160, h: 80 };
+            fill_rect(frame, bw, bh, c_rect, [80, 20, 20, 240]);
+            stroke_rect(frame, bw, bh, c_rect, [200, 50, 50, 255]);
+            draw_text(frame, bw, bh, cx + 36, cy + 16, "CLEAR WORLD?", [255, 255, 255, 255]);
+            button(frame, bw, bh, Rect { x: cx+12, y: cy+50, w: 60, h: 16 }, "YES", false);
+            button(frame, bw, bh, Rect { x: cx+88, y: cy+50, w: 60, h: 16 }, "NO", false);
+        }
+
+        // 居中模态面板
+        if self.modal_open {
+            if !self.confirm_trash {
+                for i in (0..(bw * bh * 4) as usize).step_by(4) {
+                    frame[i] = frame[i] / 3; frame[i+1] = frame[i+1] / 3; frame[i+2] = frame[i+2] / 3;
+                }
+            }
             
-            let display_mat = self.hovered.unwrap_or(self.selected);
-            draw_text(frame, bw, bh, label_bg.x + 4, label_bg.y + 6, display_mat.name(), [255, 200, 0, 255]);
+            let mx = bwi / 2 - 110; let my = bhi / 2 - 80;
+            let m_rect = Rect { x: mx, y: my, w: 220, h: 160 };
+            fill_rect(frame, bw, bh, m_rect, [40, 40, 40, 240]); stroke_rect(frame, bw, bh, m_rect, [150, 150, 150, 255]);
+            draw_text(frame, bw, bh, mx + 80, my + 10, "SETTINGS", [255, 255, 255, 255]);
+
+            button(frame, bw, bh, Rect { x: mx+12, y: my+32, w: 80, h: 16 }, "SHOW FPS", self.show_fps);
+            button(frame, bw, bh, Rect { x: mx+100, y: my+32, w: 80, h: 16 }, "HEATMAP", self.show_heatmap);
+            
+            button(frame, bw, bh, Rect { x: mx+12, y: my+52, w: 80, h: 16 }, "SHOW WIND", self.show_wind);
+            let fps_text = if self.target_fps == 0 { "MAX UNL".to_string() } else { format!("MAX {}", self.target_fps) };
+            button(frame, bw, bh, Rect { x: mx+100, y: my+52, w: 80, h: 16 }, &fps_text, false);
+
+            let t_slider = Rect { x: mx+12, y: my+76, w: 196, h: 12 };
+            fill_rect(frame, bw, bh, t_slider, [60, 60, 60, 255]); stroke_rect(frame, bw, bh, t_slider, [120, 120, 120, 255]);
+            let t_knob = t_slider.x + ((self.time_scale / 10.0) * t_slider.w as f32) as i32;
+            fill_rect(frame, bw, bh, Rect { x: t_knob-2, y: t_slider.y-2, w: 5, h: 16 }, [255, 100, 100, 255]);
+            draw_text(frame, bw, bh, mx+12, t_slider.y - 8, &format!("TIME SPEED {:.1}", self.time_scale), [255, 200, 200, 255]);
+
+            button(frame, bw, bh, Rect { x: mx+12, y: my+100, w: 80, h: 16 }, if self.is_fullscreen { "FULLSCREEN" } else { "WINDOWED" }, self.is_fullscreen);
+            let res_btn = Rect { x: mx+100, y: my+100, w: 108, h: 16 };
+            if self.is_fullscreen {
+                fill_rect(frame, bw, bh, res_btn, [30, 30, 30, 255]); draw_text(frame, bw, bh, res_btn.x + 6, res_btn.y + 5, "LOCKED IN FS", [100, 100, 100, 255]);
+            } else {
+                let (rw, rh) = RESOLUTIONS[self.res_index];
+                button(frame, bw, bh, res_btn, &format!("RES {}x{}", rw, rh), false);
+            }
+
+            button(frame, bw, bh, Rect { x: mx+12, y: my+128, w: 80, h: 16 }, "RESUME", false);
+            button(frame, bw, bh, Rect { x: mx+128, y: my+128, w: 80, h: 16 }, "EXIT GAME", true);
         }
     }
-    // pub fn draw(&self) {
-    //     // GPU 渲染重构中，旧版的 CPU 画面写入逻辑已废弃
-    // }
 
-    // ★ 新增：绘制跟随鼠标的画笔轮廓
     pub fn draw_brush_cursor(&self, frame: &mut [u8], bw: u32, bh: u32, cx: i32, cy: i32) {
-        if self.hit_test(cx, cy, bw) { return; }
+        if self.hit_test(cx, cy, bw, bh) { return; }
+
+        if self.tool == Tool::Picker {
+            draw_icon(frame, bw, bh, cx, cy - 9, IconType::Picker); return;
+        } else if self.tool == Tool::Bucket {
+            draw_icon(frame, bw, bh, cx - 4, cy - 8, IconType::Bucket); return;
+        } else if self.tool == Tool::Flashlight {
+            draw_icon(frame, bw, bh, cx - 4, cy - 4, IconType::Flashlight); return;
+        }
 
         let r = (self.brush_diameter as i32).max(1) / 2;
         let r2 = r * r;
 
-        // ★ 黑洞专属光标：白圈在内(事件视界)，红圈在外(引力范围)
-        if self.selected == Material::BlackHole {
-            let eh_r = (self.brush_diameter as i32).max(1) / 2; // 事件视界就是笔刷大小
+        if self.selected == Material::BlackHole && self.tool == Tool::Brush {
+            let eh_r = (self.brush_diameter as i32).max(1) / 2; 
             let eh_r2 = eh_r * eh_r;
-            
-            let g_r = eh_r * 4; // 引力场是白圈的 4 倍
+            let g_r = eh_r * 4; 
             let g_r2 = g_r * g_r;
             
             for dy in -g_r..=g_r {
                 for dx in -g_r..=g_r {
                     let d2 = dx * dx + dy * dy;
-                    
-                    // 1. 画中心的事件视界白圈
                     if d2 <= eh_r2 {
                         let is_inner = (dx - 1) * (dx - 1) + dy * dy > eh_r2 || (dx + 1) * (dx + 1) + dy * dy > eh_r2 || dx * dx + (dy - 1) * (dy - 1) > eh_r2 || dx * dx + (dy + 1) * (dy + 1) > eh_r2;
                         if is_inner {
                             let px = cx + dx; let py = cy + dy;
                             if px >= 0 && py >= 0 && (px as u32) < bw && (py as u32) < bh {
                                 let i = ((py as u32 * bw + px as u32) as usize) * 4;
-                                frame[i..i+4].copy_from_slice(&[255, 255, 255, 255]); // 白圈
+                                frame[i..i+4].copy_from_slice(&[255, 255, 255, 255]); 
                             }
                         }
                     }
-                    
-                    // 2. 画外围的引力场红圈
                     if d2 <= g_r2 && d2 > eh_r2 {
                         let is_outer = (dx - 1) * (dx - 1) + dy * dy > g_r2 || (dx + 1) * (dx + 1) + dy * dy > g_r2 || dx * dx + (dy - 1) * (dy - 1) > g_r2 || dx * dx + (dy + 1) * (dy + 1) > g_r2;
                         if is_outer {
                             let px = cx + dx; let py = cy + dy;
                             if px >= 0 && py >= 0 && (px as u32) < bw && (py as u32) < bh {
                                 let i = ((py as u32 * bw + px as u32) as usize) * 4;
-                                frame[i..i+4].copy_from_slice(&[255, 50, 50, 255]); // 红圈
+                                frame[i..i+4].copy_from_slice(&[255, 50, 50, 255]); 
                             }
                         }
                     }
@@ -383,7 +432,6 @@ impl UiState {
             return; 
         }
 
-        // 普通白色圆圈
         for dy in -r..=r {
             for dx in -r..=r {
                 let d2 = dx * dx + dy * dy;
@@ -393,16 +441,47 @@ impl UiState {
                         let px = cx + dx; let py = cy + dy;
                         if px >= 0 && py >= 0 && (px as u32) < bw && (py as u32) < bh {
                             let i = ((py as u32 * bw + px as u32) as usize) * 4;
-                            frame[i..i+4].copy_from_slice(&[255, 255, 255, 255]);
+                            frame[i..i+4].copy_from_slice(if self.tool == Tool::Eraser { &[255, 50, 50, 255] } else { &[255, 255, 255, 255] });
                         }
                     }
                 }
             }
         }
-    }
+    }  
 }
 
 // ---------------- UI绘制库 ----------------
+fn draw_icon(frame: &mut [u8], bw: u32, bh: u32, x: i32, y: i32, icon_type: IconType) {
+    let icon_data: &[&str] = match icon_type {
+        IconType::Gear => &["..W....W..", "...WWWW...", "W.WDDDDW.W", ".WW.WW.WW.", "..DW..WD..", "..DW..WD..", ".WW.WW.WW.", "W.WDDDDW.W", "...WWWW...", "..W....W.."],
+        IconType::Brush => &["........WW", ".......WW.", "......WG..", "....WWG...", "...WGW....", "..WG......", ".WD.......", "W.........", "..........", ".........."],
+        IconType::Eraser => &["..........", "....WWWW..", "...WWWWWW.", "..WWRRRRW.", ".WWRRRRWW.", ".WRRRRWW..", "..RRWW....", "...W......", "..........", ".........."],
+        IconType::Picker => &["........WW", ".......WW.", "......WD..", "....WWD...", "...WDW....", "..WD......", ".WD.......", "W.........", "..........", ".........."],
+        IconType::Bucket => &["..........", "..WWWW....", ".W....W...", ".WWWWWW...", ".WRRRRW...", ".WRRRRW...", "..WWWW....", "....R.....", "....R.....", ".........."],
+        IconType::Flashlight => &["...DDDD...", "..DWWWWD..", "..DWWWWD..", "...DDDD...", "....DD....", "....DD....", "....DD....", "..........", "...Y..Y...", "..Y....Y.."],
+        IconType::Trash => &["..........", "..WWWWWW..", "...WWWW...", "..W....W..", "..W.WW.W..", "..W.WW.W..", "..W.WW.W..", "..WWWWWW..", "..........", ".........."],
+        IconType::ArrowL => &[".........W", "........WW", ".......WWW", "......WWWW", ".....WWWWW", "......WWWW", ".......WWW", "........WW", ".........W", ".........."],
+        IconType::ArrowR => &["W.........", "WW........", "WWW.......", "WWWW......", "WWWWW.....", "WWWW......", "WWW.......", "WW........", "W.........", ".........."],
+    };
+
+    for (row_idx, row_str) in icon_data.iter().enumerate() {
+        for (col_idx, ch) in row_str.chars().enumerate() {
+            let px = x + col_idx as i32; let py = y + row_idx as i32;
+            if px < 0 || py < 0 || px >= bw as i32 || py >= bh as i32 { continue; }
+            let color = match ch {
+                'W' => Some([255, 255, 255, 255]), 'G' => Some([180, 180, 180, 255]),
+                'D' => Some([100, 100, 100, 255]), 'R' => Some([255, 80, 80, 255]),
+                'B' => Some([80, 180, 255, 255]),  'Y' => Some([255, 220, 80, 255]),
+                _ => None,
+            };
+            if let Some(c) = color {
+                let i = ((py as u32 * bw + px as u32) as usize) * 4;
+                frame[i..i+4].copy_from_slice(&c);
+            }
+        }
+    }
+}
+
 fn button(frame: &mut [u8], bw: u32, bh: u32, r: Rect, text: &str, active: bool) {
     let bg = if active { [70, 70, 70, 255] } else { [45, 45, 45, 255] };
     fill_rect(frame, bw, bh, r, bg);
@@ -445,7 +524,7 @@ fn draw_text(frame: &mut [u8], bw: u32, bh: u32, x: i32, y: i32, s: &str, c: [u8
 
 fn draw_dot(frame: &mut [u8], bw: u32, bh: u32, x: i32, y: i32, ch: char, c: [u8; 4]) {
     let px = x;
-    let py = if ch == '.' { y + 4 } else { y + 1 }; // 小数点靠下，冒号靠上
+    let py = if ch == '.' { y + 4 } else { y + 1 };
     
     if px >= 0 && py >= 0 && (px as u32) < bw && (py as u32) < bh {
         let i = (((py as u32) * bw + (px as u32)) as usize) * 4;

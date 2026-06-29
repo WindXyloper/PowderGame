@@ -299,6 +299,113 @@ impl World {
         }
     }
 
+    // ==========================================
+    // ★ 新增工具 1：一键清空世界 (给垃圾桶用)
+    // ==========================================
+    pub fn clear(&mut self) {
+        self.solid.fill(Solid::Empty);
+        self.water.fill(0.0);
+        self.fire.fill(0.0);
+        self.fuel.fill(0.0);
+        self.custom.fill(0);
+        self.wind_vx.fill(0.0);
+        self.wind_vy.fill(0.0);
+        self.wind_gen.fill(0);
+        self.wave.fill(0.0);
+        self.wave_v.fill(0.0);
+        self.water_vx.fill(0.0);
+        self.water_vy.fill(0.0);
+        self.solid_vx.fill(0.0);
+        self.solid_vy.fill(0.0);
+        self.active_blackholes.clear();
+        self.wind_particles.clear();
+    }
+
+    // ==========================================
+    // ★ 新增工具 2：获取指定坐标的材质 (给拾色器用)
+    // ==========================================
+    pub fn get_material_at(&self, px: i32, py: i32) -> Option<Material> {
+        if !self.in_bounds(px, py) { return None; }
+        let i = self.idx(px as u32, py as u32);
+        
+        if self.fire[i] > 0.5 { return Some(Material::Fire); }
+        if self.water[i] > 0.1 { return Some(Material::Water); }
+        if self.wind_gen[i] != 0 { return Some(Material::WindGen); }
+        
+        match self.solid[i] {
+            Solid::Sand => Some(Material::Sand),
+            Solid::Wall => Some(Material::Wall),
+            Solid::Dirt => Some(Material::Dirt),
+            Solid::Wood => Some(Material::Wood),
+            Solid::Hellrock => Some(Material::Hellrock),
+            Solid::Seed | Solid::Plant => Some(Material::Seed),
+            Solid::BlackHole => Some(Material::BlackHole),
+            _ => None, // 空气或其他
+        }
+    }
+
+    // ==========================================
+    // ★ 新增工具 3：智能油漆桶 (只替换相连的同种物质)
+    // ==========================================
+    pub fn flood_fill(&mut self, start_x: i32, start_y: i32, fill_mat: Material) {
+        if !self.in_bounds(start_x, start_y) { return; }
+        
+        // 1. 获取点击位置的初始材质
+        let target_mat_opt = self.get_material_at(start_x, start_y);
+        
+        // 2. 如果点击的地方已经是我们要填充的材质，直接取消，防止死循环
+        if target_mat_opt == Some(fill_mat) { return; } 
+
+        let mut stack = Vec::with_capacity(2048);
+        stack.push((start_x, start_y));
+        let mut rng = rand::thread_rng();
+        
+        // 3. 记录已经访问过的像素，防止在液体或复杂形状中绕圈死循环
+        let mut visited = vec![false; (self.width * self.height) as usize];
+
+        while let Some((x, y)) = stack.pop() {
+            let i = self.idx(x as u32, y as u32);
+            if visited[i] { continue; }
+            
+            // 4. 只填充和【初始点击位置】一模一样的物质
+            if self.get_material_at(x, y) == target_mat_opt {
+                visited[i] = true;
+                
+                // 清理旧属性
+                self.solid[i] = Solid::Empty;
+                self.water[i] = 0.0;
+                self.fire[i] = 0.0;
+                self.wind_gen[i] = 0;
+                self.custom[i] = 0;
+                self.fuel[i] = 0.0;
+
+                // 写入新属性
+                match fill_mat {
+                    Material::Sand => self.solid[i] = Solid::Sand,
+                    Material::Wall => self.solid[i] = Solid::Wall,
+                    Material::Dirt => self.solid[i] = Solid::Dirt,
+                    Material::Wood => { self.solid[i] = Solid::Wood; self.fuel[i] = 100.0; },
+                    Material::Hellrock => self.solid[i] = Solid::Hellrock,
+                    Material::Water => { self.water[i] = 4.0; },
+                    Material::Fire => { self.fire[i] = 4.0; },
+                    Material::Seed => { 
+                        self.solid[i] = Solid::Seed; self.fuel[i] = 100.0; 
+                        self.custom[i] = (rng.gen_range(0..=2) as u16) << 8; 
+                    },
+                    Material::Wind => { self.wind_vx[i] = 10.0; },
+                    Material::WindGen => { self.wind_gen[i] = (0 << 8) | 50; },
+                    Material::BlackHole => { self.solid[i] = Solid::BlackHole; self.custom[i] = 5; },
+                }
+
+                // 将上下左右四个邻居推入栈中
+                if x > 0 { stack.push((x - 1, y)); }
+                if x + 1 < self.width as i32 { stack.push((x + 1, y)); }
+                if y > 0 { stack.push((x, y - 1)); }
+                if y + 1 < self.height as i32 { stack.push((x, y + 1)); }
+            }
+        }
+    }
+
     fn prepare_chunks(&mut self) {
         let cw = self.chunk_w as usize;
         let ch = self.chunk_h as usize;
@@ -597,23 +704,27 @@ impl World {
                                     self.wave_v[i] += vx * 0.05; 
                                 }
 
-                                // ★ 你的新想法：风力抽取质量，转化成粒子水飞出！
-                                if speed > 3.0 && self.solid[i] == Solid::Empty { // 风速大于3，且本网格没有固体粉末
-                                    let spray_factor = (speed / 15.0).clamp(0.0, 1.0);
-                                    let amount = self.water[i] * 0.4 * spray_factor; // 根据风力决定抽走多少水
+                                // ★ 狂风撕裂：更狂暴的粒子抽取，形成漫天水雾！
+                                if speed > 2.0 && self.solid[i] == Solid::Empty {
+                                    let spray_factor = (speed / 10.0).clamp(0.2, 1.0);
+                                    // ★ 核心修复：限制单颗粒子能带走的水量，逼迫系统生成更多的散碎粒子！
+                                    let amount = (self.water[i] * spray_factor).min(0.25); 
                                     
-                                    if amount > 0.05 {
-                                        // 顺着风向找个相邻空位生成飞沫粒子
-                                        let tx = (x as i32 + vx.signum() as i32).clamp(0, w as i32 - 1);
-                                        let ty = (y as i32 + vy.signum() as i32).clamp(0, h as i32 - 1);
+                                    if amount > 0.01 { // 降低抽离门槛
+                                        // 往风的下游错开2格生成，防止粒子堆叠在原地
+                                        let tx = (x as i32 + vx.signum() as i32 * 2).clamp(0, w as i32 - 1);
+                                        let ty = (y as i32 + vy.signum() as i32 * 2).clamp(0, h as i32 - 1);
                                         let ti = self.idx(tx as u32, ty as u32);
                                         
                                         if self.solid[ti] == Solid::Empty {
                                             self.solid[ti] = Solid::WaterDrop;
-                                            self.custom[ti] = (amount * 100.0).clamp(0.0, 500.0) as u16; // 封装质量
-                                            self.solid_vx[ti] = vx * 0.6; // 沿着风向高速飞出
-                                            self.solid_vy[ti] = vy * 0.6;
-                                            self.water[i] -= amount;      // ★ 严格扣除质量
+                                            self.custom[ti] = (amount * 100.0).clamp(0.0, 500.0) as u16;
+                                            
+                                            // ★ 加入随机抖动，让水流被撕碎后呈扇形水雾散开！
+                                            self.solid_vx[ti] = vx * 0.8 + rng.gen_range(-1.0..1.0); 
+                                            self.solid_vy[ti] = vy * 0.8 + rng.gen_range(-1.5..0.0); // 被狂风掀起
+                                            
+                                            self.water[i] -= amount; 
                                             self.updated[ti] = true;
                                         }
                                     }

@@ -15,9 +15,12 @@ struct BlackHole {
 struct Uniforms { 
     time: f32, 
     bh_count: u32, 
-    pad1: u32, 
-    pad2: u32, 
-    blackholes: array<BlackHole, 16>, // 接收显卡传来的黑洞数组
+    mouse_x: f32, 
+    mouse_y: f32, 
+    active_tool: u32, 
+    show_wind: u32, // ★
+    pad2: u32, pad3: u32,
+    blackholes: array<BlackHole, 16>, 
 };
 
 // ==========================================
@@ -53,11 +56,10 @@ fn hash(p: vec2<f32>) -> f32 {
     return fract((p3.x + p3.y) * p3.z);
 }
 
-// ★ 新增：平滑的 2D 价值噪声 (Value Noise)
 fn noise(p: vec2<f32>) -> f32 {
     let i = floor(p);
     let f = fract(p);
-    let u = f * f * (3.0 - 2.0 * f); // 平滑插值
+    let u = f * f * (3.0 - 2.0 * f);
     
     let a = hash(i + vec2<f32>(0.0, 0.0));
     let b = hash(i + vec2<f32>(1.0, 0.0));
@@ -67,7 +69,6 @@ fn noise(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-// ★ 神技：FBM (分形布朗运动)，叠加多个噪声产生真实的流体涡流细节
 fn fbm(p: vec2<f32>) -> f32 {
     var v = 0.0;
     var a = 0.5;
@@ -80,19 +81,19 @@ fn fbm(p: vec2<f32>) -> f32 {
     return v;
 }
 
-// ★ 修复白内障：正确映射 0.0 到 5.0 的火量
+// ★ 修复：调整火焰渐变，强制凸显外红内黄的层次感
 fn fire_palette(t: f32) -> vec4<f32> {
-    let d = clamp(t / 5.0, 0.0, 1.0); // CPU最高是5.0，现在完美映射
+    let d = clamp(t / 5.0, 0.0, 1.0); 
     
-    let c1 = vec3<f32>(0.05, 0.0, 0.0);   // 暗烟
-    let c2 = vec3<f32>(0.8, 0.1, 0.0);    // 深红
-    let c3 = vec3<f32>(1.0, 0.5, 0.0);    // 橙色
-    let c4 = vec3<f32>(1.0, 0.9, 0.2);    // 明黄
-    let c5 = vec3<f32>(1.0, 1.0, 1.0);    // 核心亮白
+    let c1 = vec3<f32>(0.15, 0.0, 0.0);   // 外缘：暗红烟雾
+    let c2 = vec3<f32>(0.9, 0.15, 0.0);   // 中层：深红色
+    let c3 = vec3<f32>(1.0, 0.6, 0.0);    // 内层：亮橙色
+    let c4 = vec3<f32>(1.0, 0.9, 0.2);    // 焰心：明黄色
+    let c5 = vec3<f32>(1.0, 1.0, 0.8);    // 最热：白黄高光
     
     var c = c1;
-    if (d <= 0.2) { c = mix(c1, c2, smoothstep(0.0, 0.2, d)); } 
-    else if (d <= 0.4) { c = mix(c2, c3, smoothstep(0.2, 0.4, d)); } 
+    if (d <= 0.15) { c = mix(c1, c2, smoothstep(0.0, 0.15, d)); } 
+    else if (d <= 0.4) { c = mix(c2, c3, smoothstep(0.15, 0.4, d)); } 
     else if (d <= 0.7) { c = mix(c3, c4, smoothstep(0.4, 0.7, d)); } 
     else { c = mix(c4, c5, smoothstep(0.7, 1.0, d)); }
     
@@ -100,213 +101,321 @@ fn fire_palette(t: f32) -> vec4<f32> {
 }
 
 // ==========================================
-// 4. 核心片元着色器
+// 4. 核心片元着色器 (加入 2D 光追与高级水体渲染)
 // ==========================================
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let dim = vec2<i32>(textureDimensions(tex_solid));
     let base_coord = vec2<i32>(in.clip_position.xy / 2.0);
     
-    // 超出边界显示黑边
     if (base_coord.x < 0 || base_coord.y < 0 || base_coord.x >= dim.x || base_coord.y >= dim.y) {
         return vec4<f32>(0.05, 0.05, 0.08, 1.0);
     }
 
-    // ★ 真正的引力透镜 (Gravitational Lensing)
+    // 1. 引力透镜
     var distort_offset = vec2<f32>(0.0, 0.0);
     var is_event_horizon = false;
-    
-    // 遍历所有黑洞实体
     for (var i = 0u; i < uniforms.bh_count; i++) {
         let bh = uniforms.blackholes[i];
         let diff = vec2<f32>(base_coord) - bh.pos;
         let d2 = dot(diff, diff);
 
-        // 事件视界内吞噬光线
         if (d2 <= bh.eh_radius * bh.eh_radius) {
-            is_event_horizon = true;
-            break;
+            is_event_horizon = true; break;
         }
-
-        // 引力场内光线偏折
         if (d2 <= bh.g_radius * bh.g_radius) {
             let dist = sqrt(d2);
             let t = 1.0 - clamp((dist - bh.eh_radius) / (bh.g_radius - bh.eh_radius), 0.0, 1.0);
-            let max_offset = bh.eh_radius * 1.5; 
-            let lens_strength = t * t * max_offset; 
+            let lens_strength = t * t * (bh.eh_radius * 1.5); 
             distort_offset += (diff / dist) * lens_strength;
         }
     }
     
-    if (is_event_horizon) {
-        return vec4<f32>(0.02, 0.0, 0.05, 1.0); 
-    }
+    if (is_event_horizon) { return vec4<f32>(0.02, 0.0, 0.05, 1.0); }
 
-    // 计算被引力弯曲后的视觉读取坐标
     let coord = vec2<i32>(vec2<f32>(base_coord) + distort_offset);
-    var fetch_coord = coord;
-    fetch_coord.x = clamp(fetch_coord.x, 0, dim.x - 1);
-    fetch_coord.y = clamp(fetch_coord.y, 0, dim.y - 1);
+    var fetch_coord = clamp(coord, vec2<i32>(0), dim - 1);
     
     var solid_id = textureLoad(tex_solid, fetch_coord, 0).r;
 
-    // ★ 逆向搜寻算法：还原植物随风摇摆
+    // 植物随风摇摆
     var found_plant = false;
     if (solid_id != 7u) {
         for (var dx = -5; dx <= 5; dx++) {
             if (dx == 0) { continue; }
-            let orig_x = fetch_coord.x - dx;
-            let n_coord = vec2<i32>(orig_x, fetch_coord.y);
+            let n_coord = vec2<i32>(fetch_coord.x - dx, fetch_coord.y);
+            if (n_coord.x < 0 || n_coord.x >= dim.x) { continue; }
             let n_solid = textureLoad(tex_solid, n_coord, 0).r;
             
             if (n_solid == 7u) {
                 let n_custom = textureLoad(tex_custom, n_coord, 0).r;
                 let height = f32(n_custom & 0xFFu);
                 let local_wind = textureLoad(tex_wind, n_coord, 0).r;
-                
-                let wind_sway = sin(uniforms.time + f32(orig_x) * 0.1) * 1.5 + local_wind * 0.8;
-                let expected_offset = i32(round(wind_sway * (height * 0.15)));
-                
-                if (expected_offset == dx) {
+                let wind_sway = sin(uniforms.time + f32(n_coord.x) * 0.1) * 1.5 + local_wind * 0.8;
+                if (i32(round(wind_sway * (height * 0.15))) == dx) {
                     solid_id = n_solid;
                     fetch_coord = n_coord;
-                    found_plant = true;
-                    break;
+                    found_plant = true; break;
                 }
             }
         }
     }
-    if (!found_plant && solid_id == 7u) {
-        solid_id = 0u;
-    }
+    if (!found_plant && solid_id == 7u) { solid_id = 0u; }
 
-    // 读取所有的物理层数据
     let custom_val = textureLoad(tex_custom, fetch_coord, 0).r;
     let water_amt = textureLoad(tex_water, fetch_coord, 0).r;
     let wave_amt = textureLoad(tex_wave, fetch_coord, 0).r;
-    
-    // ★ 修改 1：替换原有的 fire_amt 读取，加入火焰侵蚀与扰动
-    var fire_amt = textureLoad(tex_fire, fetch_coord, 0).r;
-    if (fire_amt > 0.01) {
-        let time_speed = uniforms.time * 3.5; // ★ 速度放慢 3 倍多，火苗变得慵懒柔和
-        
-        // ★ 缩小 UV 缩放，也就是放大噪声纹理，火苗会变粗变大，不再琐碎
-        let uv = vec2<f32>(base_coord) * vec2<f32>(0.06, 0.02); 
-        let n = fbm(uv + vec2<f32>(0.0, time_speed));
-        
-        let core_defense = fire_amt / 5.0; 
-        let erode = smoothstep(core_defense - 0.2, core_defense + 0.5, 1.0 - n) * 3.0; // 让边缘过渡更柔和
-        
-        fire_amt = max(0.0, fire_amt - erode);
-        
-        // 坐标扭曲产生边缘摇曳
-        let dx = i32((n - 0.5) * 4.0);
-        let dy = i32((n - 0.5) * 6.0);
-        let distort_coord = clamp(fetch_coord + vec2<i32>(dx, dy), vec2<i32>(0), dim - 1);
-        fire_amt = max(fire_amt, textureLoad(tex_fire, distort_coord, 0).r * 0.8 - erode * 0.5);
-    }
-
     let fuel_amt = textureLoad(tex_fuel, fetch_coord, 0).r;
     
-    // UI 是单独覆盖在镜头最上方的，不需要透镜扭曲！
-    let ui_color = textureLoad(tex_ui, base_coord, 0); 
+    // 火焰扰动
+    var fire_amt = textureLoad(tex_fire, fetch_coord, 0).r;
+    if (fire_amt > 0.01) {
+        let time_speed = uniforms.time * 3.5; 
+        let uv = vec2<f32>(base_coord) * vec2<f32>(0.06, 0.02); 
+        let n = fbm(uv + vec2<f32>(0.0, time_speed));
+        let core_defense = fire_amt / 5.0; 
+        // 降低侵蚀强度，让火焰更加饱满
+        let erode = smoothstep(core_defense - 0.2, core_defense + 0.5, 1.0 - n) * 1.5; 
+        fire_amt = max(0.0, fire_amt - erode);
+        
+        let dx = i32((n - 0.5) * 4.0);
+        let dy = i32((n - 0.5) * 6.0);
+        let distort_c = clamp(fetch_coord + vec2<i32>(dx, dy), vec2<i32>(0), dim - 1);
+        fire_amt = max(fire_amt, textureLoad(tex_fire, distort_c, 0).r * 0.9 - erode * 0.5);
+    }
 
     var base_color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    
+    // ★ 核心修复：严谨的类别分离
+    var is_air = false;
+    var is_fire = false;
+    var is_solid_or_water = false;
+    var is_water_surface = false;
 
-    if (solid_id != 0u) {
-        // ★ 从大图集 (Texture Atlas) 中精准采样 PNG
+    // ==========================================
+    // 2. 材质渲染判定
+    // ==========================================
+    if (solid_id == 9u) {
+        is_solid_or_water = true;
+        // ★ 水珠形态学边缘检测
+        let n_up = textureLoad(tex_solid, clamp(fetch_coord + vec2<i32>(0, -1), vec2<i32>(0), dim - 1), 0).r;
+        let n_dn = textureLoad(tex_solid, clamp(fetch_coord + vec2<i32>(0, 1), vec2<i32>(0), dim - 1), 0).r;
+        let n_l  = textureLoad(tex_solid, clamp(fetch_coord + vec2<i32>(-1, 0), vec2<i32>(0), dim - 1), 0).r;
+        let n_r  = textureLoad(tex_solid, clamp(fetch_coord + vec2<i32>(1, 0), vec2<i32>(0), dim - 1), 0).r;
+        
+        if (n_up == 0u && n_dn == 0u && n_l == 0u && n_r == 0u) {
+            // 完全悬空的飞舞水珠：边缘深蓝，整体泛亮光
+            base_color = vec4<f32>(0.4, 0.75, 1.0, 1.0); 
+        } else if (n_up == 0u) {
+            // 水滴顶部/水面泡沫高光
+            base_color = vec4<f32>(0.9, 0.95, 1.0, 1.0); 
+        } else {
+            // 挤在一起的水块
+            base_color = vec4<f32>(0.2, 0.6, 0.9, 1.0);
+        }
+
+    } else if (solid_id != 0u) {
+        is_solid_or_water = true;
         let tex_x = fetch_coord.x % 16;
         let tex_y = i32(solid_id) * 16 + (fetch_coord.y % 16);
-        let atlas_color = textureLoad(tex_atlas, vec2<i32>(tex_x, tex_y), 0);
+        base_color = textureLoad(tex_atlas, vec2<i32>(tex_x, tex_y), 0);
 
-        if (solid_id == 6u) { 
+        if (solid_id == 6u || solid_id == 7u) { 
             let p_type = custom_val >> 8u;
-            if (p_type == 0u) { base_color = vec4<f32>(0.60, 0.80, 0.20, 1.0); }
+            if (p_type == 0u) { base_color = vec4<f32>(0.6, 0.8, 0.2, 1.0); }
             else if (p_type == 1u) { base_color = vec4<f32>(0.13, 0.55, 0.13, 1.0); }
-            else { base_color = vec4<f32>(0.0, 0.40, 0.0, 1.0); }
-            if (fuel_amt < 100.0) {
-                let burn = clamp(fuel_amt / 100.0, 0.0, 1.0);
-                base_color = vec4<f32>(base_color.rgb * burn, 1.0);
-            }
-        } else if (solid_id == 7u) { 
-            let p_type = custom_val >> 8u;
-            if (p_type == 0u) { base_color = vec4<f32>(0.60, 0.80, 0.20, 1.0); }
-            else if (p_type == 1u) { base_color = vec4<f32>(0.13, 0.55, 0.13, 1.0); }
-            else if (p_type == 2u) { base_color = vec4<f32>(0.0, 0.40, 0.0, 1.0); }
-            else if (p_type == 3u) { base_color = vec4<f32>(1.0, 0.41, 0.70, 1.0); }
-            else { base_color = vec4<f32>(1.0, 0.84, 0.0, 1.0); }
-            if (fuel_amt < 100.0) {
-                let burn = clamp(fuel_amt / 100.0, 0.0, 1.0);
-                base_color = vec4<f32>(base_color.rgb * burn, 1.0);
-            }
-        } else {
-            base_color = atlas_color;
-
-            if (solid_id == 3u && fuel_amt < 100.0) {
-                let burn = (100.0 - fuel_amt) / 100.0;
-                base_color = vec4<f32>(mix(base_color.rgb, vec3<f32>(0.82, 0.82, 0.82), burn), 1.0);
-            }
-            if (solid_id == 4u && fuel_amt > 0.0) {
-                base_color.r += 0.3; base_color.g += 0.1;
-            }
+            else if (p_type == 3u) { base_color = vec4<f32>(1.0, 0.41, 0.7, 1.0); }
+            else { base_color = vec4<f32>(0.0, 0.4, 0.0, 1.0); }
         }
         
-        var max_m = 0.0;
-        if (solid_id == 3u) { max_m = 0.25; }
-        else if (solid_id == 5u) { max_m = 0.5; }
-        else if (solid_id == 7u) { max_m = 0.15; }
+        if (fuel_amt < 100.0 && (solid_id == 3u || solid_id == 6u || solid_id == 7u)) {
+            let burn = clamp(fuel_amt / 100.0, 0.0, 1.0);
+            base_color = vec4<f32>(base_color.rgb * burn, 1.0);
+        }
 
+        var max_m = 0.0;
+        if (solid_id == 3u) { max_m = 0.25; } else if (solid_id == 5u) { max_m = 0.5; }
         if (max_m > 0.0 && water_amt > 0.0) {
             let wetness = clamp(water_amt / max_m, 0.0, 1.0);
-            if (wetness > 0.0) {
-                let darken_limit = select(0.4, 0.7, max_m >= 0.5);
-                let darken = 1.0 - (sqrt(wetness) * darken_limit);
-                base_color = vec4<f32>(max(base_color.rgb * darken, vec3<f32>(10.0/255.0)), 1.0);
-            }
+            let darken = 1.0 - (sqrt(wetness) * select(0.4, 0.7, max_m >= 0.5));
+            base_color = vec4<f32>(max(base_color.rgb * darken, vec3<f32>(0.04)), 1.0);
         }
         
     } else if (water_amt > 0.001) {
-        let t = clamp(1.0 - exp(-water_amt * 0.35) + wave_amt * 0.1, 0.0, 1.0);
-        let linear_color = vec3<f32>(
-            (20.0 + 20.0 * t) / 255.0, 
-            (60.0 + 120.0 * t) / 255.0, 
-            (160.0 + 95.0 * t) / 255.0
-        );
-        base_color = vec4<f32>(pow(linear_color, vec3<f32>(2.2)), 1.0);
+        is_solid_or_water = true;
+        let depth = clamp(water_amt / 2.0, 0.0, 1.0);
+        let water_color = mix(vec3<f32>(0.2, 0.65, 0.9), vec3<f32>(0.02, 0.15, 0.45), depth);
         
+        let w_up = textureLoad(tex_water, clamp(fetch_coord + vec2<i32>(0, -1), vec2<i32>(0), dim - 1), 0).r;
+        let s_up = textureLoad(tex_solid, clamp(fetch_coord + vec2<i32>(0, -1), vec2<i32>(0), dim - 1), 0).r;
+        
+        if (w_up < 0.05 && s_up == 0u) {
+            is_water_surface = true;
+            let highlight = clamp(wave_amt * 0.5, 0.0, 0.5);
+            base_color = vec4<f32>(water_color + vec3<f32>(0.2 + highlight), 0.9);
+        } else {
+            base_color = vec4<f32>(water_color, 0.85); 
+        }
+
     } else if (fire_amt > 0.01) {
+        is_fire = true; // ★ 火焰标记确立
         base_color = fire_palette(fire_amt);
+    } else {
+        is_air = true;
     }
 
     // ==========================================
-    // ★ 新增：2D 全局发光与光照累积
+    // 3. 2D 光线追踪 (屏幕空间阴影 & 全局光照)
     // ==========================================
     var accumulated_light = vec3<f32>(0.0);
-    var is_air = (solid_id == 0u && fire_amt <= 0.01);
+    var shadow_ray_blocked = false;
+    let sun_color = vec3<f32>(1.0, 0.95, 0.9); 
     
-    for (var dy_light = -3; dy_light <= 3; dy_light += 2) {
-        for (var dx_light = -3; dx_light <= 3; dx_light += 2) {
-            if (dx_light == 0 && dy_light == 0) { continue; }
-            let sample_c = clamp(fetch_coord + vec2<i32>(dx_light, dy_light), vec2<i32>(0), dim - 1);
-            let s_fire = textureLoad(tex_fire, sample_c, 0).r;
+    // 只给固体和液体算环境遮挡
+    if (is_solid_or_water) {
+        for (var step = 1; step <= 15; step++) {
+            let ray_c = fetch_coord + vec2<i32>(step / 2, -step);
+            if (ray_c.y < 0 || ray_c.x >= dim.x) { break; }
             
-            if (s_fire > 0.5) {
-                let dist = length(vec2<f32>(f32(dx_light), f32(dy_light)));
-                let light_color = fire_palette(s_fire).rgb;
-                let attenuation = 1.0 / (1.0 + dist * dist * 0.5); 
-                accumulated_light += light_color * attenuation * 0.4; // 叠加周边火光
+            let rs = textureLoad(tex_solid, ray_c, 0).r;
+            let rw = textureLoad(tex_water, ray_c, 0).r;
+            if (rs != 0u && rs != 9u) { shadow_ray_blocked = true; break; }
+            if (rw > 0.5) { shadow_ray_blocked = true; break; }
+        }
+
+        // ==========================================
+        // 3.2 真正的 2D 像素阴影光线追踪
+        // ==========================================
+
+        // ★ 上帝视角的动态手电筒 (点光源带阴影)
+        if (uniforms.active_tool == 5u) {
+            let m_pos = vec2<f32>(uniforms.mouse_x, uniforms.mouse_y);
+            let m_diff = m_pos - vec2<f32>(fetch_coord);
+            let m_dist = length(m_diff);
+            
+            if (m_dist < 180.0) { // 照亮极大范围
+                let dir = m_diff / m_dist;
+                let steps = i32(m_dist);
+                var pen = 0;
+                var r_pos = vec2<f32>(fetch_coord);
+                
+                for (var s = 1; s < steps; s++) {
+                    r_pos += dir;
+                    let check_c = vec2<i32>(round(r_pos));
+                    let sid = textureLoad(tex_solid, check_c, 0).r;
+                    let swater = textureLoad(tex_water, check_c, 0).r;
+                    if ((sid != 0u && sid != 9u) || swater > 0.5) { pen += 1; }
+                    if (pen > 1) { break; } // 一层遮挡
+                }
+                
+                if (pen <= 1) {
+                    let atten = 1.0 / (1.0 + m_dist * 0.04);
+                    // 手电筒发出强烈的冷白光
+                    accumulated_light += vec3<f32>(0.9, 0.95, 1.0) * atten * select(2.0, 0.8, pen == 1);
+                }
+            }
+        }
+
+        // ★ 扩大搜寻半径到 24 像素，表现更大范围火光
+        let search_radius = 24;
+        let step_size = 3; 
+
+        for (var dy_l = -search_radius; dy_l <= search_radius; dy_l += step_size) {
+            for (var dx_l = -search_radius; dx_l <= search_radius; dx_l += step_size) {
+                if (dx_l == 0 && dy_l == 0) { continue; }
+                
+                let diff = vec2<f32>(f32(dx_l), f32(dy_l));
+                let dist = length(diff);
+                if (dist > f32(search_radius)) { continue; } 
+                
+                let sample_c = fetch_coord + vec2<i32>(dx_l, dy_l);
+                if (sample_c.x < 0 || sample_c.y < 0 || sample_c.x >= dim.x || sample_c.y >= dim.y) { continue; }
+                
+                let s_fire = textureLoad(tex_fire, sample_c, 0).r;
+                
+                if (s_fire > 0.05) { 
+                    let dir = diff / dist; // 指向火焰的方向
+                    let steps = i32(dist);
+                    var ray_pos = vec2<f32>(fetch_coord);
+                    
+                    var penetration = 0; // 穿透深度
+                    
+                    // 视线步进：从当前像素向火焰步进
+                    for (var s = 1; s < steps; s++) {
+                        ray_pos += dir;
+                        let check_c = vec2<i32>(round(ray_pos));
+                        let sid = textureLoad(tex_solid, check_c, 0).r;
+                        let swater = textureLoad(tex_water, check_c, 0).r;
+                        
+                        if ((sid != 0u && sid != 9u) || swater > 0.5) {
+                            penetration += 1;
+                        }
+                        // ★ 核心修复：最多允许穿透一层障碍物，超过一层彻底阻断光照
+                        if (penetration > 1) { break; }
+                    }
+
+                    if (penetration <= 1) {
+                        let light_color = fire_palette(s_fire).rgb;
+                        
+                        // ★ 第一层全亮，深入第二层则衰减为 50%
+                        let pen_atten = select(1.0, 0.5, penetration == 1);
+                        let atten = 1.0 / (1.0 + dist * 0.25); // 平滑距离衰减
+                        let pulse = 1.0 + sin(uniforms.time * 10.0 + f32(sample_c.x) * 0.5) * 0.1;
+                        
+                        // 补偿系数：因为 step_size 是 3，我们跳过了周围的火点，所以把命中的光放大约 1.8 倍
+                        let boost_factor = 1.8;
+                        accumulated_light += light_color * atten * pulse * pen_atten * boost_factor;
+                    }
+                }
             }
         }
     }
 
+    // ==========================================
+    // 4. 光照合成 (纯正像素美学)
+    // ==========================================
     if (is_air) {
-        base_color = vec4<f32>(base_color.rgb + accumulated_light * 0.4, 1.0); // 空气吸收微弱辉光
-    } else if (solid_id != 0u) {
-        let ambient = 0.6; // 环境基础暗度
-        base_color = vec4<f32>(base_color.rgb * (ambient + accumulated_light * 2.0), 1.0); // 固体被光照亮
-    }
-    
+        // ★ 1. 恢复极客沙盒的死黑背景
+        var air_color = vec3<f32>(0.0, 0.0, 0.0);
+        
+        // ★ 2. 动态风场与引力场可视化
+        if (uniforms.show_wind == 1u) {
+            let wind_vx = textureLoad(tex_wind, fetch_coord, 0).r;
+            // 只要存在风速或引力，就显示带有透明度的灰蓝色底色
+            if (abs(wind_vx) > 0.05) {
+                let intensity = clamp(abs(wind_vx) * 0.1, 0.0, 0.5);
+                air_color = vec3<f32>(0.2, 0.25, 0.3) * intensity;
+            }
+        }
+        
+        base_color = vec4<f32>(air_color, 1.0);
+    } else if (is_fire) {
+        // ★ 火焰只显示自身颜色，绝不参与环境光叠加
+    } else {
+        // 固体和液体受光
+        // ★ 核心修复：大幅提亮环境光，让洞穴深处清晰可见
+        let ambient = vec3<f32>(0.55, 0.58, 0.65); 
+        var direct_light = vec3<f32>(0.0);
+        
+        if (!shadow_ray_blocked) {
+            // 表面受到阳光照射，叠加一定亮度 (55%环境 + 50%直射 = 105%亮度)
+            direct_light = sun_color * select(0.5, 0.8, is_water_surface); 
+        }
+        
+        let total_illumination = ambient + direct_light + accumulated_light;
+        
+        // ★ 核心修复：高光过曝部分，使用累加光本身的颜色，而不是纯白色
+        // 这样如果照亮你的是红火，物体就会泛红光
+        let color_glow = max(vec3<f32>(0.0), accumulated_light - vec3<f32>(1.2));
 
+        base_color = vec4<f32>(base_color.rgb * total_illumination + color_glow, base_color.a);
+        
+        // 安全截断防止变异
+        base_color = vec4<f32>(clamp(base_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), base_color.a);
+    }
+
+    // 绘制 UI 层叠加
+    let ui_color = textureLoad(tex_ui, base_coord, 0); 
     if (ui_color.a > 0.0) {
         base_color = vec4<f32>(ui_color.rgb * ui_color.a + base_color.rgb * (1.0 - ui_color.a), 1.0);
     }

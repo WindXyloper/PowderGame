@@ -11,9 +11,13 @@ use strum::IntoEnumIterator;
 struct ShaderUniforms {
     time: f32,
     bh_count: u32,
-    pad1: u32,
+    mouse_x: f32, 
+    mouse_y: f32, 
+    active_tool: u32,
+    show_wind: u32, // ★ 替换 pad1，用于控制风场网格渲染
     pad2: u32,
-    bh_data: [f32; 64], // 16个黑洞，每个存 (x, y, 白圈半径, 红圈半径)
+    pad3: u32,
+    bh_data: [f32; 64], 
 }
 
 pub struct Renderer {
@@ -177,19 +181,22 @@ impl Renderer {
         self.queue.write_texture(wgpu::ImageCopyTexture { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, data, wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
     }
 
-    pub fn update_world(&mut self, world: &World) {
+    pub fn update_world(&mut self, world: &World, mouse_pos: (f32, f32), tool_id: u32, show_wind: bool) {
         if self.world_size != (world.width, world.height) {
             self.world_size = (world.width, world.height); self.buffer_w = world.width; self.buffer_h = world.height; self.ui_frame.resize((world.width * world.height * 4) as usize, 0); 
             let (t1, t2, t3, t4, t5, t6, t7, t8, bg) = Self::create_bind_group(&self.device, &self.bind_group_layout, world.width, world.height, &self.uniform_buffer, &self.tex_atlas);
             self.tex_solid = t1; self.tex_custom = t2; self.tex_water = t3; self.tex_wave = t4; self.tex_fire = t5; self.tex_fuel = t6; self.tex_ui = t7; self.tex_wind = t8; self.bind_group = bg;
         }
 
-        let time = world.frame_count as f32 * 0.05;
-        // ★ 将时间和活着的黑洞一起打包发给 GPU
         let mut uniforms = ShaderUniforms {
             time: world.frame_count as f32 * 0.05,
             bh_count: world.active_blackholes.len().min(16) as u32,
-            pad1: 0, pad2: 0, bh_data: [0.0; 64],
+            mouse_x: mouse_pos.0,
+            mouse_y: mouse_pos.1,
+            active_tool: tool_id,
+            show_wind: if show_wind { 1 } else { 0 }, // ★ 获取UI状态
+            pad2: 0, pad3: 0,
+            bh_data: [0.0; 64],
         };
         for (i, bh) in world.active_blackholes.iter().take(16).enumerate() {
             uniforms.bh_data[i * 4 + 0] = bh.0;
