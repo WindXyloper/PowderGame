@@ -237,8 +237,8 @@ fn main() {
                 let world_mouse_x = mouse_pos.0 / SCALE as f32;
                 let world_mouse_y = mouse_pos.1 / SCALE as f32;
                 let tool_id = if ui.tool == Tool::Flashlight && ui.flashlight_on { 5 } else { 0 };
-                // ★ 把 ui.show_wind 传进去
-                renderer.update_world(&world, (world_mouse_x, world_mouse_y), tool_id, ui.show_wind);
+                // ★ 把 ui.show_wind 和 ui.show_heatmap 传进去
+                renderer.update_world(&world, (world_mouse_x, world_mouse_y), tool_id, ui.show_wind, ui.show_heatmap);
 
                 // ==========================================
                 // 2. CPU 绘制 UI 缓冲 (调色盘、按钮、光标)

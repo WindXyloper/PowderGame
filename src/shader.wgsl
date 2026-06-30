@@ -18,8 +18,9 @@ struct Uniforms {
     mouse_x: f32, 
     mouse_y: f32, 
     active_tool: u32, 
-    show_wind: u32, // ★
-    pad2: u32, pad3: u32,
+    show_wind: u32,
+    show_heatmap: u32, // ★ 接收热力图显示状态
+    pad3: u32,
     blackholes: array<BlackHole, 16>, 
 };
 
@@ -34,8 +35,9 @@ struct Uniforms {
 @group(0) @binding(5) var tex_fuel:   texture_2d<f32>;
 @group(0) @binding(6) var tex_ui:     texture_2d<f32>;
 @group(0) @binding(7) var tex_wind:   texture_2d<f32>;
-@group(0) @binding(8) var<uniform> uniforms: Uniforms;
-@group(0) @binding(9) var tex_atlas:  texture_2d<f32>;
+@group(0) @binding(8) var tex_temp:   texture_2d<f32>; // ★ 新增温度贴图
+@group(0) @binding(9) var<uniform> uniforms: Uniforms; // ★ 偏移
+@group(0) @binding(10) var tex_atlas: texture_2d<f32>; // ★ 偏移
 
 // ==========================================
 // 3. 辅助函数
@@ -267,11 +269,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // ==========================================
     // 3. 2D 光线追踪 (屏幕空间阴影 & 全局光照)
     // ==========================================
-    var accumulated_light = vec3<f32>(0.0);
+    // ★ 修复：将手电筒和火焰的光分离，以便赋予不同的空气能见度！
+    var flashlight_light = vec3<f32>(0.0);
+    var fire_light = vec3<f32>(0.0);
     var shadow_ray_blocked = false;
     let sun_color = vec3<f32>(1.0, 0.95, 0.9); 
     
-    // 只给固体和液体算环境遮挡
+    // 3.1 环境遮挡 (AO) 只针对固体和液体
     if (is_solid_or_water) {
         for (var step = 1; step <= 15; step++) {
             let ray_c = fetch_coord + vec2<i32>(step / 2, -step);
@@ -282,136 +286,189 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             if (rs != 0u && rs != 9u) { shadow_ray_blocked = true; break; }
             if (rw > 0.5) { shadow_ray_blocked = true; break; }
         }
+    }
 
-        // ==========================================
-        // 3.2 真正的 2D 像素阴影光线追踪
-        // ==========================================
+    // ==========================================
+    // 3.2 真正的 2D 像素阴影光线追踪 (全局受光)
+    // ==========================================
 
-        // ★ 上帝视角的动态手电筒 (点光源带阴影)
-        if (uniforms.active_tool == 5u) {
-            let m_pos = vec2<f32>(uniforms.mouse_x, uniforms.mouse_y);
-            let m_diff = m_pos - vec2<f32>(fetch_coord);
-            let m_dist = length(m_diff);
+    // ★ 上帝视角的动态手电筒 (引入体积透射率的半透明光追)
+    if (uniforms.active_tool == 5u) {
+        let m_pos = vec2<f32>(uniforms.mouse_x, uniforms.mouse_y);
+        let m_diff = m_pos - vec2<f32>(fetch_coord);
+        let m_dist = length(m_diff);
+        
+        if (m_dist < 400.0) { 
+            let dir = m_diff / m_dist;
+            let steps = i32(m_dist);
+            var transmittance = 1.0; // ★ 透射率，初始为 100% 畅通无阻
+            var r_pos = vec2<f32>(fetch_coord);
             
-            if (m_dist < 180.0) { // 照亮极大范围
-                let dir = m_diff / m_dist;
-                let steps = i32(m_dist);
-                var pen = 0;
-                var r_pos = vec2<f32>(fetch_coord);
+            for (var s = 1; s < steps; s++) { 
+                r_pos += dir;
+                let check_c = vec2<i32>(round(r_pos));
+                let sid = textureLoad(tex_solid, check_c, 0).r;
+                let swater = textureLoad(tex_water, check_c, 0).r;
                 
-                for (var s = 1; s < steps; s++) {
-                    r_pos += dir;
-                    let check_c = vec2<i32>(round(r_pos));
-                    let sid = textureLoad(tex_solid, check_c, 0).r;
-                    let swater = textureLoad(tex_water, check_c, 0).r;
-                    if ((sid != 0u && sid != 9u) || swater > 0.5) { pen += 1; }
-                    if (pen > 1) { break; } // 一层遮挡
+                // 1. 硬遮挡：遇到砖墙、木头、沙子等不透明实体，透射率瞬间归零
+                // ★ 修复：将网格水(swater)从绝对遮挡中移除！
+                if (sid != 0u && sid != 9u && sid != 11u) { 
+                    transmittance = 0.0; 
+                    break; 
                 }
                 
-                if (pen <= 1) {
-                    let atten = 1.0 / (1.0 + m_dist * 0.04);
-                    // 手电筒发出强烈的冷白光
-                    accumulated_light += vec3<f32>(0.9, 0.95, 1.0) * atten * select(2.0, 0.8, pen == 1);
+                // 2. 软遮挡 (透射衰减)：光线穿过水体或蒸汽时，由于吸收和散射而平滑衰减
+                if (sid == 11u) {
+                    transmittance *= 0.92; // 蒸汽阻力小，衰减慢
+                    if (transmittance < 0.01) { break; } 
+                } else if (sid == 9u || swater > 0.1) { 
+                    // ★ 修复：粒子水滴(9u) 和 网格死水(swater > 0.1) 统一享受水体透射率！
+                    transmittance *= 0.85; // 水体更致密，光在水下迅速衰减
+                    if (transmittance < 0.01) { break; } 
                 }
             }
+            
+            // 只有透射率大于 0 时，光才能到达当前像素
+            if (transmittance > 0.0) {
+                let flashlight_color = vec3<f32>(1.0, 0.75, 0.3);
+                let atten = 1.0 / (1.0 + m_dist * 0.008); 
+                let edge_fade = 1.0 - smoothstep(200.0, 400.0, m_dist); 
+                
+                // ★ 最终光照乘上透射率 transmittance！
+                flashlight_light += flashlight_color * atten * edge_fade * transmittance * 2.5; 
+            }
         }
+    }
 
-        // ★ 扩大搜寻半径到 24 像素，表现更大范围火光
-        let search_radius = 24;
-        let step_size = 3; 
+    // ★ 火焰的光追
+    let search_radius = 16; // 缩小火焰光晕范围 (24 -> 16)
+    let step_size = 4;      // 增大采样步长，减少计算次数 (3 -> 4)
 
-        for (var dy_l = -search_radius; dy_l <= search_radius; dy_l += step_size) {
-            for (var dx_l = -search_radius; dx_l <= search_radius; dx_l += step_size) {
-                if (dx_l == 0 && dy_l == 0) { continue; }
+    for (var dy_l = -search_radius; dy_l <= search_radius; dy_l += step_size) {
+        for (var dx_l = -search_radius; dx_l <= search_radius; dx_l += step_size) {
+            if (dx_l == 0 && dy_l == 0) { continue; }
+            
+            let diff = vec2<f32>(f32(dx_l), f32(dy_l));
+            let dist = length(diff);
+            if (dist > f32(search_radius)) { continue; } 
+            
+            let sample_c = fetch_coord + vec2<i32>(dx_l, dy_l);
+            if (sample_c.x < 0 || sample_c.y < 0 || sample_c.x >= dim.x || sample_c.y >= dim.y) { continue; }
+            
+            let s_fire = textureLoad(tex_fire, sample_c, 0).r;
+            
+            if (s_fire > 0.05) { 
+                let dir = diff / dist; 
+                let steps = i32(dist);
+                var ray_pos = vec2<f32>(fetch_coord);
                 
-                let diff = vec2<f32>(f32(dx_l), f32(dy_l));
-                let dist = length(diff);
-                if (dist > f32(search_radius)) { continue; } 
+                var penetration = 0; 
                 
-                let sample_c = fetch_coord + vec2<i32>(dx_l, dy_l);
-                if (sample_c.x < 0 || sample_c.y < 0 || sample_c.x >= dim.x || sample_c.y >= dim.y) { continue; }
-                
-                let s_fire = textureLoad(tex_fire, sample_c, 0).r;
-                
-                if (s_fire > 0.05) { 
-                    let dir = diff / dist; // 指向火焰的方向
-                    let steps = i32(dist);
-                    var ray_pos = vec2<f32>(fetch_coord);
+                for (var s = 1; s < steps; s++) {
+                    ray_pos += dir;
+                    let check_c = vec2<i32>(round(ray_pos));
+                    let sid = textureLoad(tex_solid, check_c, 0).r;
+                    let swater = textureLoad(tex_water, check_c, 0).r;
                     
-                    var penetration = 0; // 穿透深度
-                    
-                    // 视线步进：从当前像素向火焰步进
-                    for (var s = 1; s < steps; s++) {
-                        ray_pos += dir;
-                        let check_c = vec2<i32>(round(ray_pos));
-                        let sid = textureLoad(tex_solid, check_c, 0).r;
-                        let swater = textureLoad(tex_water, check_c, 0).r;
-                        
-                        if ((sid != 0u && sid != 9u) || swater > 0.5) {
-                            penetration += 1;
-                        }
-                        // ★ 核心修复：最多允许穿透一层障碍物，超过一层彻底阻断光照
-                        if (penetration > 1) { break; }
+                    if ((sid != 0u && sid != 9u) || swater > 0.5) {
+                        penetration += 1;
                     }
+                    if (penetration > 1) { break; }
+                }
 
-                    if (penetration <= 1) {
-                        let light_color = fire_palette(s_fire).rgb;
-                        
-                        // ★ 第一层全亮，深入第二层则衰减为 50%
-                        let pen_atten = select(1.0, 0.5, penetration == 1);
-                        let atten = 1.0 / (1.0 + dist * 0.25); // 平滑距离衰减
-                        let pulse = 1.0 + sin(uniforms.time * 10.0 + f32(sample_c.x) * 0.5) * 0.1;
-                        
-                        // 补偿系数：因为 step_size 是 3，我们跳过了周围的火点，所以把命中的光放大约 1.8 倍
-                        let boost_factor = 1.8;
-                        accumulated_light += light_color * atten * pulse * pen_atten * boost_factor;
-                    }
+                if (penetration <= 1) {
+                    let light_color = fire_palette(s_fire).rgb;
+                    let pen_atten = select(1.0, 0.5, penetration == 1);
+                    let atten = 1.0 / (1.0 + dist * 0.25); 
+                    let pulse = 1.0 + sin(uniforms.time * 10.0 + f32(sample_c.x) * 0.5) * 0.1;
+                    let boost_factor = 1.8;
+                    // 存入专属的 fire_light 变量
+                    fire_light += light_color * atten * pulse * pen_atten * boost_factor;
                 }
             }
         }
     }
 
+    // 综合光照用于实体照亮
+    let accumulated_light = flashlight_light + fire_light;
+
+    // 获取当前温度
+    let temp_val = textureLoad(tex_temp, fetch_coord, 0).r;
+
     // ==========================================
     // 4. 光照合成 (纯正像素美学)
     // ==========================================
     if (is_air) {
-        // ★ 1. 恢复极客沙盒的死黑背景
         var air_color = vec3<f32>(0.0, 0.0, 0.0);
         
-        // ★ 2. 动态风场与引力场可视化
+        // 风场与引力场可视化
         if (uniforms.show_wind == 1u) {
             let wind_vx = textureLoad(tex_wind, fetch_coord, 0).r;
-            // 只要存在风速或引力，就显示带有透明度的灰蓝色底色
             if (abs(wind_vx) > 0.05) {
                 let intensity = clamp(abs(wind_vx) * 0.1, 0.0, 0.5);
-                air_color = vec3<f32>(0.2, 0.25, 0.3) * intensity;
+                air_color += vec3<f32>(0.2, 0.25, 0.3) * intensity;
             }
+        }
+        
+        // ★ 分离透明度：手电筒高亮 (0.25)，火焰微晕 (0.05)
+        if (length(flashlight_light) > 0.01) {
+            air_color += flashlight_light * 0.25; 
+        }
+        if (length(fire_light) > 0.01) {
+            air_color += fire_light * 0.05; // 保持背景干净，仅留极淡的光晕
         }
         
         base_color = vec4<f32>(air_color, 1.0);
     } else if (is_fire) {
-        // ★ 火焰只显示自身颜色，绝不参与环境光叠加
+        // 火焰保持自身颜色
     } else {
-        // 固体和液体受光
-        // ★ 核心修复：大幅提亮环境光，让洞穴深处清晰可见
         let ambient = vec3<f32>(0.55, 0.58, 0.65); 
         var direct_light = vec3<f32>(0.0);
-        
-        if (!shadow_ray_blocked) {
-            // 表面受到阳光照射，叠加一定亮度 (55%环境 + 50%直射 = 105%亮度)
-            direct_light = sun_color * select(0.5, 0.8, is_water_surface); 
-        }
+        if (!shadow_ray_blocked) { direct_light = sun_color * select(0.5, 0.8, is_water_surface); }
         
         let total_illumination = ambient + direct_light + accumulated_light;
-        
-        // ★ 核心修复：高光过曝部分，使用累加光本身的颜色，而不是纯白色
-        // 这样如果照亮你的是红火，物体就会泛红光
         let color_glow = max(vec3<f32>(0.0), accumulated_light - vec3<f32>(1.2));
-
-        base_color = vec4<f32>(base_color.rgb * total_illumination + color_glow, base_color.a);
         
-        // 安全截断防止变异
+        // 蒸汽的强丁达尔散射
+        if (solid_id == 11u) {
+            base_color = vec4<f32>(base_color.rgb * total_illumination + accumulated_light * 0.6 + color_glow, 0.85);
+        } else {
+            base_color = vec4<f32>(base_color.rgb * total_illumination + color_glow, base_color.a);
+        }
         base_color = vec4<f32>(clamp(base_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), base_color.a);
+    }
+
+    // ★ 核心修复：把热源和冷源的光晕提取出来，无视材质，强行叠加在最上层！
+    if (temp_val > 300.0) {
+        let glow = clamp((temp_val - 300.0) / 200.0, 0.0, 1.0);
+        base_color = vec4<f32>(base_color.rgb + vec3<f32>(1.0, 0.2, 0.1) * glow * 0.25, base_color.a);
+    } else if (temp_val < -20.0) {
+        let glow = clamp(( -20.0 - temp_val ) / 80.0, 0.0, 1.0);
+        base_color = vec4<f32>(base_color.rgb + vec3<f32>(0.1, 0.6, 1.0) * glow * 0.25, base_color.a);
+    }
+
+    // ==========================================
+    // 5. 红外热成像模式 (Heatmap Overlay)
+    // ==========================================
+    if (uniforms.show_heatmap == 1u) {
+        var heat_color = vec3<f32>(0.0, 0.0, 0.0);
+        
+        if (temp_val < 25.0) {
+            let cold_t = clamp((25.0 - temp_val) / 100.0, 0.0, 1.0);
+            heat_color = mix(vec3<f32>(0.0), vec3<f32>(0.0, 0.5, 1.0), cold_t); // 黑->蓝
+        } else if (temp_val > 25.0) {
+            let hot_t = clamp((temp_val - 25.0) / 400.0, 0.0, 1.0);
+            if (hot_t < 0.5) {
+                heat_color = mix(vec3<f32>(0.0), vec3<f32>(1.0, 0.0, 0.0), hot_t * 2.0); // 黑->红
+            } else {
+                heat_color = mix(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 0.8), (hot_t - 0.5) * 2.0); // 红->白黄
+            }
+        }
+        
+        // ★ 修改：将强制覆盖改为“保留原图 80% 亮度 + 加法叠加 40% 的热力色”
+        // 这样既能清晰看到原本的颗粒和光影，又能看到像红外护目镜一样淡淡的冷暖滤镜！
+        let mixed_color = base_color.rgb * 0.8 + heat_color * 0.4;
+        base_color = vec4<f32>(clamp(mixed_color, vec3<f32>(0.0), vec3<f32>(1.0)), base_color.a);
     }
 
     // 绘制 UI 层叠加

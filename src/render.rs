@@ -15,7 +15,7 @@ struct ShaderUniforms {
     mouse_y: f32, 
     active_tool: u32,
     show_wind: u32, // ★ 替换 pad1，用于控制风场网格渲染
-    pad2: u32,
+    show_heatmap: u32, // ★ 替换 pad2，对接 WGSL 接收热力图显示状态
     pad3: u32,
     bh_data: [f32; 64], 
 }
@@ -26,16 +26,15 @@ pub struct Renderer {
     
     tex_solid: wgpu::Texture, tex_custom: wgpu::Texture, tex_water: wgpu::Texture,
     tex_wave: wgpu::Texture, tex_fire: wgpu::Texture, tex_fuel: wgpu::Texture, 
-    tex_ui: wgpu::Texture, tex_wind: wgpu::Texture,
+    tex_ui: wgpu::Texture, tex_wind: wgpu::Texture, tex_temp: wgpu::Texture, // ★ 新增 tex_temp
     
-    // ★ 新增：存 PNG 贴图的大图集 (Texture Atlas)
     tex_atlas: wgpu::Texture,
     uniform_buffer: wgpu::Buffer,
     
     bind_group: wgpu::BindGroup, pub buffer_w: u32, pub buffer_h: u32, world_size: (u32, u32),
 
     buf_solid: Vec<u8>, buf_custom: Vec<u8>, buf_water: Vec<u8>, buf_wave: Vec<u8>, 
-    buf_fire: Vec<u8>, buf_fuel: Vec<u8>, buf_wind: Vec<u8>,
+    buf_fire: Vec<u8>, buf_fuel: Vec<u8>, buf_wind: Vec<u8>, buf_temp: Vec<u8>, // ★ 新增 buf_temp
     pub ui_frame: Vec<u8>, buf_ui: Vec<u8>,
 }
 
@@ -95,14 +94,15 @@ impl Renderer {
         // ==========================================
 
         let mut entries = Vec::new();
-        for i in 0..8 {
+        // ★ 循环扩大到 0..9，涵盖 binding 0~8 (0~7 是原有的，8 是新增的 tex_temp)
+        for i in 0..9 {
             let sample_type = if i == 0 || i == 1 { wgpu::TextureSampleType::Uint } else { wgpu::TextureSampleType::Float { filterable: false } };
             entries.push(wgpu::BindGroupLayoutEntry { binding: i, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { multisampled: false, view_dimension: wgpu::TextureViewDimension::D2, sample_type }, count: None });
         }
-        // binding 8: Uniforms (Time)
-        entries.push(wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None });
-        // binding 9: Texture Atlas
-        entries.push(wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { multisampled: false, view_dimension: wgpu::TextureViewDimension::D2, sample_type: wgpu::TextureSampleType::Float { filterable: false } }, count: None });
+        // ★ binding 9: Uniforms (向后移了一位)
+        entries.push(wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None });
+        // ★ binding 10: Texture Atlas (向后移了一位)
+        entries.push(wgpu::BindGroupLayoutEntry { binding: 10, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { multisampled: false, view_dimension: wgpu::TextureViewDimension::D2, sample_type: wgpu::TextureSampleType::Float { filterable: false } }, count: None });
         
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Layout"), entries: &entries });
 
@@ -117,18 +117,21 @@ impl Renderer {
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() }, depth_stencil: None, multisample: wgpu::MultisampleState::default(), multiview: None,
         });
 
-        let (t1, t2, t3, t4, t5, t6, t7, t8, bind_group) = Self::create_bind_group(&device, &bind_group_layout, world_w, world_h, &uniform_buffer, &tex_atlas);
+        let (t1, t2, t3, t4, t5, t6, t7, t8, t9, bind_group) = Self::create_bind_group(&device, &bind_group_layout, world_w, world_h, &uniform_buffer, &tex_atlas);
 
         Self {
             surface, device, queue, config, size, render_pipeline, bind_group_layout, uniform_buffer, tex_atlas,
-            tex_solid: t1, tex_custom: t2, tex_water: t3, tex_wave: t4, tex_fire: t5, tex_fuel: t6, tex_ui: t7, tex_wind: t8, bind_group,
+            // ★ 加上 tex_temp: t9
+            tex_solid: t1, tex_custom: t2, tex_water: t3, tex_wave: t4, tex_fire: t5, tex_fuel: t6, tex_ui: t7, tex_wind: t8, tex_temp: t9, bind_group,
             buffer_w: world_w, buffer_h: world_h, world_size: (world_w, world_h),
-            buf_solid: vec![], buf_custom: vec![], buf_water: vec![], buf_wave: vec![], buf_fire: vec![], buf_fuel: vec![], buf_wind: vec![],
+            // ★ 加上 buf_temp: vec![]
+            buf_solid: vec![], buf_custom: vec![], buf_water: vec![], buf_wave: vec![], buf_fire: vec![], buf_fuel: vec![], buf_wind: vec![], buf_temp: vec![],
             ui_frame: vec![0; (world_w * world_h * 4) as usize], buf_ui: vec![],
         }
     }
 
-    fn create_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, w: u32, h: u32, u_buf: &wgpu::Buffer, atlas: &wgpu::Texture) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
+        // ★ 增加 t_temp 返回值
+    fn create_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, w: u32, h: u32, u_buf: &wgpu::Buffer, atlas: &wgpu::Texture) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let create_tex = |lbl: &str, fmt: wgpu::TextureFormat| device.create_texture(&wgpu::TextureDescriptor { label: Some(lbl), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: fmt, usage, view_formats: &[] });
@@ -141,6 +144,7 @@ impl Renderer {
         let t_fuel = create_tex("Fuel", wgpu::TextureFormat::R32Float);
         let t_ui = create_tex("UI", wgpu::TextureFormat::Rgba8UnormSrgb);
         let t_wind = create_tex("Wind", wgpu::TextureFormat::R32Float);
+        let t_temp = create_tex("Temp", wgpu::TextureFormat::R32Float); // ★
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Bind Group"), layout,
@@ -153,11 +157,12 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&t_fuel.create_view(&wgpu::TextureViewDescriptor::default())) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&t_ui.create_view(&wgpu::TextureViewDescriptor::default())) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&t_wind.create_view(&wgpu::TextureViewDescriptor::default())) },
-                wgpu::BindGroupEntry { binding: 8, resource: u_buf.as_entire_binding() }, // ★ 笔误已修复为 u_buf
-                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&atlas.create_view(&wgpu::TextureViewDescriptor::default())) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&t_temp.create_view(&wgpu::TextureViewDescriptor::default())) }, // ★ 挂载 temp
+                wgpu::BindGroupEntry { binding: 9, resource: u_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&atlas.create_view(&wgpu::TextureViewDescriptor::default())) },
             ],
         });
-        (t_solid, t_custom, t_water, t_wave, t_fire, t_fuel, t_ui, t_wind, bind_group)
+        (t_solid, t_custom, t_water, t_wave, t_fire, t_fuel, t_ui, t_wind, t_temp, bind_group)
     }
 
     pub fn resize(&mut self, new_size: PhysicalSize<u32>) {
@@ -181,11 +186,13 @@ impl Renderer {
         self.queue.write_texture(wgpu::ImageCopyTexture { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, data, wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
     }
 
-    pub fn update_world(&mut self, world: &World, mouse_pos: (f32, f32), tool_id: u32, show_wind: bool) {
+    pub fn update_world(&mut self, world: &World, mouse_pos: (f32, f32), tool_id: u32, show_wind: bool, show_heatmap: bool) {
         if self.world_size != (world.width, world.height) {
             self.world_size = (world.width, world.height); self.buffer_w = world.width; self.buffer_h = world.height; self.ui_frame.resize((world.width * world.height * 4) as usize, 0); 
-            let (t1, t2, t3, t4, t5, t6, t7, t8, bg) = Self::create_bind_group(&self.device, &self.bind_group_layout, world.width, world.height, &self.uniform_buffer, &self.tex_atlas);
-            self.tex_solid = t1; self.tex_custom = t2; self.tex_water = t3; self.tex_wave = t4; self.tex_fire = t5; self.tex_fuel = t6; self.tex_ui = t7; self.tex_wind = t8; self.bind_group = bg;
+            // ★ 加上 t9
+            let (t1, t2, t3, t4, t5, t6, t7, t8, t9, bg) = Self::create_bind_group(&self.device, &self.bind_group_layout, world.width, world.height, &self.uniform_buffer, &self.tex_atlas);
+            // ★ 加上 self.tex_temp = t9
+            self.tex_solid = t1; self.tex_custom = t2; self.tex_water = t3; self.tex_wave = t4; self.tex_fire = t5; self.tex_fuel = t6; self.tex_ui = t7; self.tex_wind = t8; self.tex_temp = t9; self.bind_group = bg;
         }
 
         let mut uniforms = ShaderUniforms {
@@ -195,7 +202,8 @@ impl Renderer {
             mouse_y: mouse_pos.1,
             active_tool: tool_id,
             show_wind: if show_wind { 1 } else { 0 }, // ★ 获取UI状态
-            pad2: 0, pad3: 0,
+            show_heatmap: if show_heatmap { 1 } else { 0 }, // ★ 获取热力图状态
+            pad3: 0,
             bh_data: [0.0; 64],
         };
         for (i, bh) in world.active_blackholes.iter().take(16).enumerate() {
@@ -223,6 +231,10 @@ impl Renderer {
         self.write_tex(&self.tex_fuel, &self.buf_fuel, rb_fl, world.width, world.height);
         let rb_wind = Self::pad_and_copy(unsafe { std::slice::from_raw_parts(world.wind_vx.as_ptr() as *const u8, world.wind_vx.len() * 4) }, world.width, world.height, 4, &mut self.buf_wind);
         self.write_tex(&self.tex_wind, &self.buf_wind, rb_wind, world.width, world.height);
+        
+        // ★ 核心修复：把温度数据上传到 GPU！
+        let rb_temp = Self::pad_and_copy(unsafe { std::slice::from_raw_parts(world.temp.as_ptr() as *const u8, world.temp.len() * 4) }, world.width, world.height, 4, &mut self.buf_temp);
+        self.write_tex(&self.tex_temp, &self.buf_temp, rb_temp, world.width, world.height);
     }
     
     pub fn update_ui(&mut self) {

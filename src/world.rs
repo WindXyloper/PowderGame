@@ -20,13 +20,15 @@ pub struct World {
     pub fire: Vec<f32>,
     pub custom: Vec<u16>,
 
-    // ★ 新增：风场与粒子系统
     pub wind_vx: Vec<f32>,
     pub wind_vy: Vec<f32>,
-    // 增加 vx, vy 两个属性，记录粒子自身的惯性
-    pub wind_particles: Vec<(f32, f32, f32, f32, f32)>, // (x, y, vx, vy, life)
-    pub wind_gen: Vec<u16>, // ★ 新增：隐形风场发生器层！
-    pub active_blackholes: Vec<(f32, f32, f32, f32)>, // ★ 新增
+    pub wind_particles: Vec<(f32, f32, f32, f32, f32)>, 
+    pub wind_gen: Vec<u16>, 
+    pub active_blackholes: Vec<(f32, f32, f32, f32)>, 
+
+    // ★ 新增：热力学系统
+    pub temp: Vec<f32>,              // 当前网格的真实温度
+    pub is_thermal_source: Vec<bool>,// 这个网格是否被锁死了温度 (恒温源)
 
     water_delta: Vec<f32>,
     water_vx: Vec<f32>,
@@ -85,8 +87,11 @@ impl World {
             wind_vx: vec![0.0; n],
             wind_vy: vec![0.0; n],
             wind_particles: Vec::new(),
-            wind_gen: vec![0; n], // ★ 新增
-            active_blackholes: Vec::new(), // ★ 新增
+            wind_gen: vec![0; n], 
+            active_blackholes: Vec::new(), 
+
+            temp: vec![25.0; n],               // ★ 默认室温 25度
+            is_thermal_source: vec![false; n], // ★ 默认没有恒温源
 
             water_delta: vec![0.0; n],
             water_vx: vec![0.0; n],
@@ -112,7 +117,10 @@ impl World {
         let mut new_custom = vec![0u16; n];
         let mut new_wind_vx = vec![0.0f32; n];
         let mut new_wind_vy = vec![0.0f32; n];
-        let mut new_wind_gen = vec![0u16; n]; // ★ 新增
+        let mut new_wind_gen = vec![0u16; n]; 
+        
+        let mut new_temp = vec![25.0; n];               // ★
+        let mut new_is_thermal_source = vec![false; n]; // ★
 
         let copy_w = self.width.min(new_w);
         let copy_h = self.height.min(new_h);
@@ -132,6 +140,9 @@ impl World {
                 new_wind_vx[new_i] = self.wind_vx[old_i];
                 new_wind_vy[new_i] = self.wind_vy[old_i];
                 new_wind_gen[new_i] = self.wind_gen[old_i]; // ★ 新增
+
+                new_temp[new_i] = self.temp[old_i];                           // ★
+                new_is_thermal_source[new_i] = self.is_thermal_source[old_i]; // ★
             }
         }
 
@@ -150,6 +161,9 @@ impl World {
         self.wind_vy = new_wind_vy;
         self.wind_gen = new_wind_gen; // ★ 新增
         self.wind_particles.clear();
+
+        self.temp = new_temp;                             // ★
+        self.is_thermal_source = new_is_thermal_source;   // ★
 
         self.water_delta = vec![0.0; n];
         self.water_vx = vec![0.0; n];
@@ -172,6 +186,7 @@ impl World {
         } else { (sum + Self::MAX_OVER) / 2.0 }
     }
 
+    // ★ 接收画笔向量
     // ★ 接收画笔向量
     pub fn paint_circle(&mut self, cx: i32, cy: i32, diameter: u32, mat: Material, brush_vx: f32, brush_vy: f32) {
         let r = (diameter as i32).max(1) / 2;
@@ -215,39 +230,48 @@ impl World {
                         }
                     }
                     Material::Wind => {
-                        // ★ 生成风场
                         let limit = 8.0; 
                         let mut vx = brush_vx;
                         let mut vy = brush_vy;
                         let speed = (vx * vx + vy * vy).sqrt();
-                        
                         if speed > 0.01 {
-                            if speed > limit {
-                                vx = (vx / speed) * limit;
-                                vy = (vy / speed) * limit;
-                            }
+                            if speed > limit { vx = (vx / speed) * limit; vy = (vy / speed) * limit; }
                             self.wind_vx[i] = (self.wind_vx[i] + vx).clamp(-15.0, 15.0);
                             self.wind_vy[i] = (self.wind_vy[i] + vy).clamp(-15.0, 15.0);
                         }
                     }
                     Material::WindGen => {
-                        // ★ 放开限制：让风速可以随着手速爆发到极高！
-                        // 但是为了保证能塞入 u16，我们把它按比例映射到 0~65535。
-                        // 由于极坐标更利于保存，我们存：角度(8位) 和 强度(8位)
-                        
                         let speed = (brush_vx * brush_vx + brush_vy * brush_vy).sqrt();
                         if speed > 0.01 {
-                            // 角度: atan2 范围是 -PI 到 PI，映射到 0~255
                             let angle = brush_vy.atan2(brush_vx);
                             let angle_u8 = ((angle + std::f32::consts::PI) / (std::f32::consts::PI * 2.0) * 255.0).clamp(0.0, 255.0) as u16;
-                            
-                            // 强度: 最高纪录到 30.0，映射到 1~255 (0用来表示没有风场)
                             let speed_u8 = (speed * 8.0).clamp(1.0, 255.0) as u16;
-                            
                             self.wind_gen[i] = (angle_u8 << 8) | speed_u8;
                         }
                     }
-                    Material::BlackHole => {} // 黑洞的 Brush 被上层拦截了，这里置空即可
+                    Material::BlackHole => {} 
+                    
+                    // ★ 新增：画出冰与蒸汽
+                    Material::Ice => {
+                        self.solid[i] = Solid::Ice; 
+                        self.temp[i] = -10.0; // 冰块自带低温
+                        self.water[i] = 0.0; 
+                        self.custom[i] = 2000; // ★ 修复：给画出来的冰赋予高坚固度，防止它被秒融化
+                    }
+                    Material::Steam => {
+                        self.solid[i] = Solid::Steam; 
+                        self.temp[i] = 120.0; // 蒸汽自带高温
+                        self.water[i] = 0.0; 
+                    }
+                    // ★ 新增：画出恒温源
+                    Material::HeatSource => {
+                        self.is_thermal_source[i] = true;
+                        self.temp[i] = 500.0; // 死锁在 500度
+                    }
+                    Material::ColdSource => {
+                        self.is_thermal_source[i] = true;
+                        self.temp[i] = -100.0; // 死锁在 -100度
+                    }
                 }
             }
         }
@@ -258,18 +282,10 @@ impl World {
         if !self.in_bounds(cx, cy) { return; }
         let i = self.idx(cx as u32, cy as u32);
         self.solid[i] = Solid::BlackHole;
-        
-        // 清理原地的其他物质
-        self.water[i] = 0.0;
-        self.fire[i] = 0.0;
-        self.fuel[i] = 0.0;
-        
-        // 存入引力半径 (受画笔控制，上限255)
+        self.water[i] = 0.0; self.fire[i] = 0.0; self.fuel[i] = 0.0;
         let radius = (diameter / 2).max(1).min(255) as u16; 
         self.custom[i] = radius; 
     }
-
-
 
     pub fn erase_circle(&mut self, cx: i32, cy: i32, diameter: u32) {
         let r = (diameter as i32).max(1) / 2;
@@ -277,24 +293,19 @@ impl World {
         for dy in -r..=r {
             for dx in -r..=r {
                 if dx * dx + dy * dy > r2 { continue; }
-                let x = cx + dx;
-                let y = cy + dy;
+                let x = cx + dx; let y = cy + dy;
                 if !self.in_bounds(x, y) { continue; }
                 let i = self.idx(x as u32, y as u32);
                 self.solid[i] = Solid::Empty;
                 self.fuel[i] = 0.0;
-                self.solid_vx[i] = 0.0;
-                self.solid_vy[i] = 0.0;
-                self.water[i] = 0.0;
-                self.fire[i] = 0.0;
-                self.wave[i] = 0.0;
-                self.wave_v[i] = 0.0;
-                self.water_vx[i] = 0.0;
-                self.water_vy[i] = 0.0;
+                self.solid_vx[i] = 0.0; self.solid_vy[i] = 0.0;
+                self.water[i] = 0.0; self.fire[i] = 0.0;
+                self.wave[i] = 0.0; self.wave_v[i] = 0.0;
+                self.water_vx[i] = 0.0; self.water_vy[i] = 0.0;
                 self.custom[i] = 0; 
-                self.wind_vx[i] = 0.0; // ★ 清理风场
-                self.wind_vy[i] = 0.0;
-                self.wind_gen[i] = 0; // ★ 新增：橡皮擦清理发生器
+                self.wind_vx[i] = 0.0; self.wind_vy[i] = 0.0;
+                self.wind_gen[i] = 0; 
+                self.is_thermal_source[i] = false; // ★ 橡皮擦掉恒温源
             }
         }
     }
@@ -319,6 +330,9 @@ impl World {
         self.solid_vy.fill(0.0);
         self.active_blackholes.clear();
         self.wind_particles.clear();
+        
+        self.temp.fill(25.0); // ★ 恢复室温
+        self.is_thermal_source.fill(false); // ★ 清除恒温源
     }
 
     // ==========================================
@@ -349,6 +363,13 @@ impl World {
     // ==========================================
     pub fn flood_fill(&mut self, start_x: i32, start_y: i32, fill_mat: Material) {
         if !self.in_bounds(start_x, start_y) { return; }
+        
+        // ★ 核心防御：危险的力场和标记绝对不允许被大面积填充！
+        match fill_mat {
+            Material::Wind | Material::WindGen | Material::BlackHole | 
+            Material::HeatSource | Material::ColdSource => return,
+            _ => {}
+        }
         
         // 1. 获取点击位置的初始材质
         let target_mat_opt = self.get_material_at(start_x, start_y);
@@ -392,9 +413,13 @@ impl World {
                         self.solid[i] = Solid::Seed; self.fuel[i] = 100.0; 
                         self.custom[i] = (rng.gen_range(0..=2) as u16) << 8; 
                     },
-                    Material::Wind => { self.wind_vx[i] = 10.0; },
-                    Material::WindGen => { self.wind_gen[i] = (0 << 8) | 50; },
-                    Material::BlackHole => { self.solid[i] = Solid::BlackHole; self.custom[i] = 5; },
+                    // ★ 补齐新增的三态实体
+                    Material::Ice => { self.solid[i] = Solid::Ice; self.temp[i] = -10.0; self.custom[i] = 3000; }, // ★ 修复：同步赋予耐久
+                    Material::Steam => { self.solid[i] = Solid::Steam; self.temp[i] = 120.0; },
+                    
+                    // 被防御机制拦截的，此处补空分支消除编译报错
+                    Material::Wind | Material::WindGen | Material::BlackHole | 
+                    Material::HeatSource | Material::ColdSource => {}
                 }
 
                 // 将上下左右四个邻居推入栈中
@@ -434,14 +459,18 @@ impl World {
                 for x in x_start..x_end {
                     let i = (y * w + x) as usize;
 
-                    // ★ 有水、有火、或有风，保持唤醒
+                    // ★ 有水、有火、有风、有异常温差或恒温源，保持唤醒 (防止热传导由于区块休眠而中断)
                     if water[i] > 0.001 || fire[i] > 0.001 || wind_vx[i].abs() > 0.2 || wind_vy[i].abs() > 0.2 
                         || solid[i] == Solid::BlackHole || self.wind_gen[i] != 0 
+                        || self.is_thermal_source[i] || self.temp[i] < 23.0 || self.temp[i] > 27.0 
                     {
                         active = true; break 'outer;
                     }
 
                     let s = solid[i];
+                    if s.category() == crate::cells::PhysicsCategory::Gas {
+                        active = true; break 'outer; // ★ 修复：气体一直在做布朗运动，强制保持唤醒
+                    }
                     if s.category() == crate::cells::PhysicsCategory::Powder {
                         if s == Solid::Seed { active = true; break 'outer; }
                         if y + 1 < h {
@@ -488,28 +517,174 @@ impl World {
         }
     }
 
-    pub fn update(&mut self) {
+        pub fn update(&mut self) {
         self.prepare_chunks(); 
         
-        // 1. 先计算风场（风可能会在这个阶段撕碎水面，把水转换为 WaterDrop）
+        // ★ 0. 热力学计算与三态相变先行！
+        self.update_thermodynamics();
+
         self.update_wind();   
-        
-        // 2. 检查有没有悬空的水，把它剥离成自由落体的 WaterDrop
-        // self.convert_falling_water(); 
-        
-        // 3. 动力学引擎介入：让所有的粉末、沙子，以及刚才产生的 WaterDrop 进行下落、受风吹飞和碰撞检测
         self.update_kinematics();
-        
-        // 4. 剩下的那些安安稳稳趴在地上没有掉下去的水，进行连通器和水压摊平模拟
         self.update_water();
         self.update_wave();
-        
-        // 5. 其他慢速的化学反应与生态逻辑
         self.update_dirt();
         self.update_plants(); 
         self.update_fire();   
 
         self.frame_count += 1; 
+    }
+
+    // ========== ★ 核心：热力学传导与三态变化 ==========
+    fn update_thermodynamics(&mut self) {
+        let w = self.width;
+        let h = self.height;
+        let mut next_temp = self.temp.clone(); // 双缓冲避免方向性偏差
+        let mut rng = rand::thread_rng();
+
+        for cy in 0..self.chunk_h {
+            for cx in 0..self.chunk_w {
+                if !self.active_chunks[(cy * self.chunk_w + cx) as usize] { continue; }
+                let y_start = cy * Self::CHUNK_SIZE;
+                let y_end = (y_start + Self::CHUNK_SIZE).min(h);
+                let x_start = cx * Self::CHUNK_SIZE;
+                let x_end = (x_start + Self::CHUNK_SIZE).min(w);
+
+                for y in y_start..y_end {
+                    for x in x_start..x_end {
+                        let i = self.idx(x, y);
+                        let mut t = self.temp[i];
+
+                        // 1. 恒温源死锁
+                        if self.is_thermal_source[i] {
+                            next_temp[i] = t;
+                            continue;
+                        }
+
+                        // 2. 火焰暴力加热
+                        if self.fire[i] > 0.1 {
+                            t = (t + self.fire[i] * 20.0).min(800.0);
+                        }
+
+                                                // 3. 拉普拉斯热传导 (加法吸热模型 + 绝对稳定系数)
+                        let mut laplacian = 0.0;
+                        
+                        let get_cond = |s: Solid, w: f32| -> f32 {
+                            if w > 0.01 { 0.3 } 
+                            else if s == Solid::Empty { 0.05 } // 空气保有基础传热率，配合锅的吸热
+                            else { s.conductivity() }
+                        };
+                        
+                        let my_cond = get_cond(self.solid[i], self.water[i]);
+                        
+                        let calc_transfer = |neighbor_i: usize| -> f32 {
+                            let n_cond = get_cond(self.solid[neighbor_i], self.water[neighbor_i]);
+                            // ★ 恢复加法模型：高导热物质(锅)可以主动去“吸”周围带火空气的热量！
+                            let k_eff = my_cond + n_cond; 
+                            return (self.temp[neighbor_i] - t) * k_eff;
+                        };
+
+                        if y > 0 { laplacian += calc_transfer(self.idx(x, y-1)); }
+                        if y + 1 < h { laplacian += calc_transfer(self.idx(x, y+1)); }
+                        if x > 0 { laplacian += calc_transfer(self.idx(x-1, y)); }
+                        if x + 1 < w { laplacian += calc_transfer(self.idx(x+1, y)); }
+
+                        // ★ 乘数 0.12 是魔法数字！它让最高导热的地狱岩极限传热总和被限制在 0.57 倍，数学上绝对不会触发 NaN 爆炸！
+                        t += laplacian * 0.12; 
+
+                        // 4. 自然冷却趋近室温 (25度)
+                        if self.solid[i] == Solid::Empty && self.water[i] < 0.01 {
+                            // ★ 空气快速散热恢复：火焰熄灭后，残留红外印记 1~2 秒内就会消散干净
+                            t += (25.0 - t) * 0.05;  
+                        } else {
+                            // 固体/水极度保温，被烧热了就不会轻易凉下来
+                            t += (25.0 - t) * 0.0005; 
+                        }
+                        
+                        // ★ 终极保险：强行剔除 NaN 并锁死极限温度范围
+                        if t.is_nan() { t = 25.0; }
+                        next_temp[i] = t.clamp(-250.0, 1500.0);
+
+                        // ==========================================
+                        // 5. 三态变化 (完全基于绝对温度场)
+                        // ==========================================
+                        
+                        // A. 水 -> 冰 (含网格水与飞舞水滴)
+                        if t < -2.0 {
+                            if self.water[i] > 0.05 && self.solid[i] == Solid::Empty {
+                                self.solid[i] = Solid::Ice;
+                                self.water[i] = 0.0;
+                                self.custom[i] = 3000; 
+                                next_temp[i] += 15.0;  
+                            } else if self.solid[i] == Solid::WaterDrop { 
+                                self.solid[i] = Solid::Ice;
+                                self.custom[i] = 3000; 
+                                next_temp[i] += 15.0;  
+                            }
+                        }
+                        
+                        // B. 冰 -> 水 
+                        if self.solid[i] == Solid::Ice {
+                            if t > 0.0 {
+                                next_temp[i] = -2.0; 
+                                // ★ 修复 1：绝对温度压制。如果撞进极度高温区(>100度)，无视耐久直接秒融化！否则缓慢融化。
+                                let melt_dmg = if t > 100.0 { 3000 } else { (t * 0.02).max(1.0) as u16 }; 
+                                if self.custom[i] > melt_dmg {
+                                    self.custom[i] -= melt_dmg;
+                                } else {
+                                    self.solid[i] = Solid::Empty;
+                                    self.water[i] = 1.0; 
+                                    self.custom[i] = 0;
+                                }
+                            }
+                        }
+                        
+                        // C. 水 -> 蒸汽 (含网格水与飞舞水滴)
+                        if t > 100.0 {
+                            if self.water[i] > 0.05 && self.solid[i] == Solid::Empty {
+                                self.solid[i] = Solid::Steam;
+                                self.water[i] = 0.0;
+                                next_temp[i] -= 50.0; 
+                            } else if self.solid[i] == Solid::WaterDrop { 
+                                self.solid[i] = Solid::Steam;
+                                self.custom[i] = 0;
+                                next_temp[i] -= 50.0; 
+                            }
+                        }
+                        
+                        // D. 蒸汽 -> 水 
+                        if self.solid[i] == Solid::Steam {
+                            let mut touch_ceiling = false;
+                            
+                            if y == 0 {
+                                touch_ceiling = true;
+                            } else {
+                                let u_idx = self.idx(x, y - 1);
+                                let u_solid = self.solid[u_idx];
+                                if u_solid != Solid::Empty && u_solid != Solid::Steam {
+                                    touch_ceiling = true;
+                                }
+                            }
+                            
+                            // ★ 修复 2：温度绝对判定法则
+                            // 蒸汽在室温下必须碰到天花板才凝结，但如果撞进半空中的极端冷区(<15度)，直接强制触发冷凝！
+                            if touch_ceiling || t < 15.0 {
+                                let condense_chance = if t < 0.0 { 
+                                    1.0 // 遇到 0度 以下的极寒领域，100% 瞬间全部凝结成水
+                                } else { 
+                                    ((100.0 - t) * 0.005).clamp(0.01, 0.3) // 普通碰壁冷凝
+                                }; 
+                                
+                                if rng.gen_bool(condense_chance as f64) {
+                                    self.solid[i] = Solid::WaterDrop; 
+                                    self.custom[i] = 15; 
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.temp = next_temp;
     }
 
         // ★ 悬空即解体：从下往上遍历，一帧内引爆悬空水
@@ -911,15 +1086,25 @@ impl World {
                         // ★ 如果这个格子在这一帧已经被别的地方移过来了，绝对不能再碰它！
                         if self.updated[i] { continue; }
                         
-                        // 只有粉末（沙子、泥土、种子等）参与运动学计算
-                        if self.solid[i].category() != crate::cells::PhysicsCategory::Powder { continue; }
+                        let category = self.solid[i].category();
+                        // ★ 粉末和气体同时参与运动学计算
+                        if category != crate::cells::PhysicsCategory::Powder && category != crate::cells::PhysicsCategory::Gas { continue; }
 
                         // 1. 物理受力计算 (v = v0 + at)
-                        self.solid_vy[i] += gravity * self.solid[i].gravity_mod();
+                        let my_density = self.solid[i].density(); 
                         
-                        let my_density = self.solid[i].density(); // 提取自身密度备用
-                        self.solid_vx[i] *= self.solid[i].air_friction(); 
-                        self.solid_vy[i] *= air_friction_y;
+                        if category == crate::cells::PhysicsCategory::Gas {
+                            // ★ 气体：反重力向上，附带强烈布朗运动扰动 (弥散效应)
+                            self.solid_vy[i] += gravity * self.solid[i].gravity_mod();
+                            self.solid_vx[i] += rng.gen_range(-0.8..0.8); 
+                            self.solid_vx[i] *= self.solid[i].air_friction();
+                            self.solid_vy[i] *= 0.9;
+                        } else {
+                            // 粉末：正常受重力下落
+                            self.solid_vy[i] += gravity * self.solid[i].gravity_mod();
+                            self.solid_vx[i] *= self.solid[i].air_friction(); 
+                            self.solid_vy[i] *= air_friction_y;
+                        }
 
                         // ★ 新增：水滴内聚力（防散沙 Boids 算法）
                         if self.solid[i] == Solid::WaterDrop {
@@ -934,18 +1119,45 @@ impl World {
 
                         // 限制最高速度
                         self.solid_vx[i] = self.solid_vx[i].clamp(-max_vx, max_vx);
-                        // ★ 关键修改：把向上的极限速度（负数）放宽到 -15.0，而下落依然是 6.0
+                        // ★ 把向上的极限速度放宽，让蒸汽能乱窜
                         self.solid_vy[i] = self.solid_vy[i].clamp(-15.0, max_vy);
 
                         let vx = self.solid_vx[i];
                         let vy = self.solid_vy[i];
 
-                        // ★ 新增：提前融化判定（如果落入死水或砸到实地）
-                        if self.solid[i] == Solid::WaterDrop && y + 1 < h {
-                            let down_i = self.idx(x, y + 1);
-                            let down_solid = self.solid[down_i];
-                            // 铁律：撞到死水，或者撞到真正的地面，瞬间融化
-                            if self.water[down_i] >= 0.1 || (down_solid != Solid::Empty && down_solid != Solid::WaterDrop) {
+                        // ★ 修复：水滴的完美融合判定（自身 + 8邻域死水张力吸收，以及正下方实地撞击）
+                        if self.solid[i] == Solid::WaterDrop {
+                            let mut should_melt = false;
+                            
+                            // 1. 如果自身就在死水里，或者正下方是实地
+                            if self.water[i] >= 0.1 { 
+                                should_melt = true; 
+                            } else if y + 1 < h {
+                                let down_i = self.idx(x, y + 1);
+                                let down_solid = self.solid[down_i];
+                                if down_solid != Solid::Empty && down_solid != Solid::WaterDrop {
+                                    should_melt = true;
+                                }
+                            }
+                            
+                            // 2. 如果八邻域有死水，利用表面张力强行吸收
+                            if !should_melt {
+                                for dy in -1..=1i32 {
+                                    for dx in -1..=1i32 {
+                                        if dx == 0 && dy == 0 { continue; }
+                                        let nx = x as i32 + dx;
+                                        let ny = y as i32 + dy;
+                                        if self.in_bounds(nx, ny) {
+                                            if self.water[self.idx(nx as u32, ny as u32)] >= 0.1 {
+                                                should_melt = true; break;
+                                            }
+                                        }
+                                    }
+                                    if should_melt { break; }
+                                }
+                            }
+
+                            if should_melt {
                                 let amt = self.custom[i] as f32 / 100.0;
                                 self.solid[i] = Solid::Empty;
                                 self.custom[i] = 0;
@@ -961,7 +1173,7 @@ impl World {
                         }
 
                         // 如果几乎静止，并且正下方有支撑，就不做昂贵的射线步进，给 CPU 省算力
-                        if vy.abs() < 0.5 && y + 1 < h {
+                        if category == crate::cells::PhysicsCategory::Powder && vy.abs() < 0.5 && y + 1 < h {
                             let down_i = self.idx(x, y + 1);
                             let down_solid = self.solid[down_i];
                             let down_water = self.water[down_i];
@@ -1038,8 +1250,11 @@ impl World {
                                     if target_solid == Solid::Empty {
                                         if target_water < 0.1 {
                                             can_enter = true; 
+                                        // ★ 核心修复：如果是气体，允许无视水压进入水体，它会和水互换位置，形成“冒泡”！
+                                        } else if category == crate::cells::PhysicsCategory::Gas {
+                                            can_enter = true;
                                         } else if self.solid[i] == Solid::WaterDrop {
-                                            hit_wall = true; // ★ 水滴碰到水池，判定为碰撞，让它在后面还原
+                                            hit_wall = true; 
                                             break;
                                         } else if my_density > 1.0 {
                                             can_enter = true; 
