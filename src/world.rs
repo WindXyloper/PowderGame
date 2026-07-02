@@ -923,12 +923,14 @@ impl World {
                                 }
                             }
 
-                            // 4. 力场注入粉末系统！(受向心力和风机控制)
+                            // 4. 力场注入粒子系统！(粉末与气体受向心力和风机推流)
                             let category = self.solid[i].category();
-                            if category == crate::cells::PhysicsCategory::Powder {
+                            // ★ 修复：把气体(Gas)也加入受风列表！
+                            if category == crate::cells::PhysicsCategory::Powder || category == crate::cells::PhysicsCategory::Gas {
                                 let accel_factor = match self.solid[i] {
                                     Solid::Sand => 0.25, 
-                                    Solid::WaterDrop => 0.35, // ★ 水滴很轻，极易被风吹飞
+                                    Solid::WaterDrop => 0.35, 
+                                    Solid::Steam => 0.60,     // ★ 蒸汽是气体，受风系数极高，会被风机狂暴吹飞！
                                     Solid::Dirt => {
                                         let wetness = (self.water[i] / 0.5).clamp(0.0, 1.0);
                                         0.15 - wetness * 0.13 
